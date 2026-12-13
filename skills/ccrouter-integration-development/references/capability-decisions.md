@@ -144,6 +144,11 @@ Use for found/arrival/completion/failure observation, latency and sanitized attr
 
 Use `PageShow/PageHide` to observe whether a PageRoute is current in an active Outlet. It is not pixel visibility and not Widget creation/destruction. Use foreground/background only for app lifecycle observation. Do not own/dispose resources from these callbacks.
 
+Covering a Managed page with a PopupRoute and then dismissing it delivers
+`onPageHide` and `onPageShow` without rebuilding the subscriber through the
+lifecycle binding. Foreign PageRoutes can still rebuild when Flutter reports
+route status changes. Subscribers inside the PopupRoute remain inert.
+
 ### Development Diagnostics
 
 Use `CCRouterDevToolsPanel` from `ccrouter_devtools` only in an application-owned

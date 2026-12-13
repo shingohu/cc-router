@@ -803,6 +803,9 @@ the Service Contract.
   and never retain callback Route/Context objects in diagnostics.
 - Use `CCNavigationAspect` only for observation and sanitized telemetry. It must not change navigation decisions or synchronously re-enter navigation.
 - Use `CCPageLifecycleMixin` or `CCPageLifecycleListener` for PageShow/PageHide and application foreground/background observation. Use Flutter `initState/dispose` for Widget lifetime.
+  On Managed pages, opening and closing a covering PopupRoute delivers
+  `onPageHide` and `onPageShow` without scheduling a rebuild from the lifecycle
+  subscription. Foreign PageRoutes continue to bind through Flutter route status.
 - Use Route Service for page-instance resources that must survive PageHide and be disposed only after the exact managed RouteEntry is removed.
   Every sync/async and optional lookup validates the owning Runtime generation;
   foreign payloads and old mounted pages cannot borrow current resources by

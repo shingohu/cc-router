@@ -319,6 +319,55 @@ final class _CCPageLifecycleHostScope extends InheritedWidget {
       oldWidget.hostId != hostId;
 }
 
+/// Reads Flutter's route status at the managed RouteEntry boundary.
+///
+/// Only this widget depends on [ModalRoute.of] for the binding. Its stable child
+/// can subscribe to the exact PageRoute without inheriting route status changes.
+final class _CCPageLifecycleRouteBinding extends StatelessWidget {
+  /// Wraps managed destination content without owning its Route lifetime.
+  const _CCPageLifecycleRouteBinding({required this.child});
+
+  /// Destination subtree owned by the current managed RouteEntry.
+  final Widget child;
+
+  @override
+  /// Publishes an identity only when Flutter encloses the content in a PageRoute.
+  Widget build(BuildContext context) {
+    final route = ModalRoute.of(context);
+    return route is PageRoute<dynamic>
+        ? _CCPageLifecycleRouteScope(route: route, child: child)
+        : child;
+  }
+}
+
+/// Exposes the exact managed PageRoute independently of its visibility.
+final class _CCPageLifecycleRouteScope extends InheritedWidget {
+  /// Provides [route] for lifecycle consumers in this route's Navigator.
+  const _CCPageLifecycleRouteScope({required this.route, required super.child});
+
+  /// Route instance used by the Host ledger to dispatch lifecycle callbacks.
+  final PageRoute<dynamic> route;
+
+  /// Resolves the scoped Route only within the Navigator that owns it.
+  ///
+  /// A nested Navigator's pages and popups inherit the outer scope but have
+  /// their own ModalRoute. They use the regular Flutter lookup instead.
+  static PageRoute<dynamic>? maybeRouteOf(BuildContext context) {
+    final scope = context
+        .dependOnInheritedWidgetOfExactType<_CCPageLifecycleRouteScope>();
+    if (scope == null ||
+        !identical(scope.route.navigator, Navigator.maybeOf(context))) {
+      return null;
+    }
+    return scope.route;
+  }
+
+  @override
+  /// Rebinds descendants only when the exact Route instance changes.
+  bool updateShouldNotify(_CCPageLifecycleRouteScope oldWidget) =>
+      !identical(oldWidget.route, route);
+}
+
 /// Mutable Host ledger retained only by the Flutter integration layer.
 final class _CCPageLifecycleHostRecord {
   /// Creates a detached Host record with the root Outlet active by default.
@@ -541,7 +590,10 @@ final class _CCPageLifecycleConsumer {
   /// Binds to the nearest Host scope and enclosing PageRoute.
   void bind(BuildContext context) {
     final hostId = _CCPageLifecycleHostScope.maybeHostIdOf(context);
-    final modalRoute = ModalRoute.of(context);
+    final modalRoute = hostId == null
+        ? null
+        : _CCPageLifecycleRouteScope.maybeRouteOf(context) ??
+              ModalRoute.of(context);
     final route = modalRoute is PageRoute<dynamic> ? modalRoute : null;
     if (_hostId == hostId && identical(_route, route)) return;
     _subscription?.dispose();
