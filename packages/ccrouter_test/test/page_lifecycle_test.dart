@@ -5,6 +5,233 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  testWidgets('dialog preserves managed lifecycle subscribers without builds', (
+    tester,
+  ) async {
+    addTearDown(CCRouterHost.shutdown);
+    final mixinEvents = <String>[];
+    final listenerEvents = <String>[];
+    final popupEvents = <String>[];
+    final mixinKey = GlobalKey();
+    final listenerKey = GlobalKey();
+    const childKey = ValueKey('stable-page-child');
+    final page = _MixinLifecyclePage(
+      key: mixinKey,
+      label: 'managed',
+      events: mixinEvents,
+      child: CCPageLifecycleListener(
+        key: listenerKey,
+        onPageShow: () => listenerEvents.add('show'),
+        onPageHide: () => listenerEvents.add('hide'),
+        child: const SizedBox(key: childKey),
+      ),
+    );
+    await _mountManagedApp(tester, home: page);
+    expect(mixinEvents, ['managed:show']);
+    expect(listenerEvents, ['show']);
+
+    final watched = {
+      mixinKey.currentContext!: 'Mixin',
+      listenerKey.currentContext!: 'Listener',
+      tester.element(find.byKey(childKey)): 'child',
+    };
+    final rebuilds = <String>[];
+    final originalOnRebuild = debugOnRebuildDirtyWidget;
+    debugOnRebuildDirtyWidget = (element, builtOnce) {
+      originalOnRebuild?.call(element, builtOnce);
+      final watchedName = watched[element];
+      if (watchedName != null) rebuilds.add(watchedName);
+    };
+    try {
+      final dialog = showDialog<void>(
+        context: mixinKey.currentContext!,
+        builder: (_) => CCPageLifecycleListener(
+          onPageShow: () => popupEvents.add('show'),
+          onPageHide: () => popupEvents.add('hide'),
+          child: const AlertDialog(title: Text('cover managed page')),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(mixinEvents, ['managed:show', 'managed:hide']);
+      expect(listenerEvents, ['show', 'hide']);
+      final openingRebuilds = List.of(rebuilds);
+      rebuilds.clear();
+
+      Navigator.of(mixinKey.currentContext!).pop();
+      await tester.pumpAndSettle();
+      await dialog;
+      expect(mixinEvents, ['managed:show', 'managed:hide', 'managed:show']);
+      expect(listenerEvents, ['show', 'hide', 'show']);
+      expect(popupEvents, isEmpty);
+      expect(
+        {'open': openingRebuilds, 'close': rebuilds},
+        {'open': isEmpty, 'close': isEmpty},
+      );
+    } finally {
+      debugOnRebuildDirtyWidget = originalOnRebuild;
+    }
+  });
+
+  testWidgets('retained subscriber rebinds to a different managed PageRoute', (
+    tester,
+  ) async {
+    addTearDown(CCRouterHost.shutdown);
+    final inDetail = ValueNotifier(false);
+    addTearDown(inDetail.dispose);
+    final events = <String>[];
+    final pageKey = GlobalKey();
+    final subscriber = _MixinLifecyclePage(
+      key: pageKey,
+      label: 'moving',
+      events: events,
+    );
+    Widget slot({required bool detail}) => ValueListenableBuilder<bool>(
+      valueListenable: inDetail,
+      child: subscriber,
+      builder: (_, selected, child) =>
+          selected == detail ? child! : const SizedBox.shrink(),
+    );
+
+    await _mountManagedApp(
+      tester,
+      home: slot(detail: false),
+      detail: slot(detail: true),
+    );
+    final state = pageKey.currentState!;
+    expect(events, ['moving:show']);
+
+    final detailResult = CCRouter.navigator.push<void>(
+      const _LifecycleDetailIntent(),
+    );
+    await tester.pumpAndSettle();
+    expect(events, ['moving:show', 'moving:hide']);
+
+    inDetail.value = true;
+    await tester.pumpAndSettle();
+    expect(pageKey.currentState, same(state));
+    expect(events, ['moving:show', 'moving:hide', 'moving:show']);
+
+    CCRouter.navigator.pop();
+    await tester.pumpAndSettle();
+    await detailResult;
+    expect(events, [
+      'moving:show',
+      'moving:hide',
+      'moving:show',
+      'moving:hide',
+    ]);
+  });
+
+  testWidgets('retained managed subscriber rebinds to a new Host scope', (
+    tester,
+  ) async {
+    addTearDown(CCRouterHost.shutdown);
+    final firstHost = CCNavigationHost(id: 'lifecycle.first');
+    final secondHost = CCNavigationHost(id: 'lifecycle.second');
+    final selectedHost = ValueNotifier(firstHost);
+    addTearDown(selectedHost.dispose);
+    final pageKey = GlobalKey();
+    final events = <String>[];
+    late Route<dynamic> route;
+    await _mountManagedApp(
+      tester,
+      home: Builder(
+        builder: (context) {
+          route = ModalRoute.of(context)!;
+          return ValueListenableBuilder<CCNavigationHost>(
+            valueListenable: selectedHost,
+            child: _MixinLifecyclePage(
+              key: pageKey,
+              label: 'managed',
+              events: events,
+            ),
+            builder: (_, host, child) => CCRouterApp(host: host, child: child!),
+          );
+        },
+      ),
+    );
+
+    final state = pageKey.currentState!;
+    void reportTop(CCNavigationHost host) =>
+        CCPageLifecycleHostBridge.didChangeTop(
+          hostId: host.id,
+          outlet: 'root',
+          topRoute: route,
+        );
+
+    expect(events, isEmpty);
+    reportTop(firstHost);
+    expect(events, ['managed:show']);
+
+    selectedHost.value = secondHost;
+    await tester.pumpAndSettle();
+    expect(pageKey.currentState, same(state));
+    expect(events, ['managed:show', 'managed:hide']);
+
+    reportTop(firstHost);
+    expect(events, ['managed:show', 'managed:hide']);
+    reportTop(secondHost);
+    expect(events, ['managed:show', 'managed:hide', 'managed:show']);
+  });
+
+  testWidgets('nested Navigator subscribers use their own Route', (
+    tester,
+  ) async {
+    addTearDown(CCRouterHost.shutdown);
+    final host = CCNavigationHost(id: 'lifecycle.nested');
+    final outerEvents = <String>[];
+    final innerEvents = <String>[];
+    final popupEvents = <String>[];
+    final innerKey = GlobalKey();
+    await _mountManagedApp(
+      tester,
+      host: host,
+      home: CCPageLifecycleListener(
+        onPageShow: () => outerEvents.add('show'),
+        onPageHide: () => outerEvents.add('hide'),
+        child: Navigator(
+          observers: [LifecycleTestObserver(hostId: host.id, outlet: 'nested')],
+          onGenerateRoute: (_) => MaterialPageRoute<void>(
+            builder: (_) => CCPageLifecycleListener(
+              key: innerKey,
+              onPageShow: () => innerEvents.add('show'),
+              onPageHide: () => innerEvents.add('hide'),
+              child: const SizedBox.shrink(),
+            ),
+          ),
+        ),
+      ),
+    );
+    expect(outerEvents, ['show']);
+    expect(innerEvents, isEmpty);
+    CCPageLifecycleHostBridge.setActiveOutlets(
+      hostId: host.id,
+      outlets: const ['root', 'nested'],
+    );
+    expect(innerEvents, ['show']);
+
+    final innerContext = innerKey.currentContext!;
+    final dialog = showDialog<void>(
+      context: innerContext,
+      useRootNavigator: false,
+      builder: (_) => CCPageLifecycleListener(
+        onPageShow: () => popupEvents.add('show'),
+        onPageHide: () => popupEvents.add('hide'),
+        child: const AlertDialog(title: Text('nested dialog')),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(outerEvents, ['show']);
+    expect(innerEvents, ['show', 'hide']);
+
+    Navigator.of(innerContext).pop();
+    await tester.pumpAndSettle();
+    await dialog;
+    expect(outerEvents, ['show']);
+    expect(innerEvents, ['show', 'hide', 'show']);
+    expect(popupEvents, isEmpty);
+  });
+
   testWidgets(
     'Mixin follows current PageRoute and application lifecycle transitions',
     (tester) async {
@@ -254,14 +481,17 @@ void main() {
 
 final class _MixinLifecyclePage extends StatefulWidget {
   const _MixinLifecyclePage({
+    super.key,
     required this.label,
     required this.events,
     this.onContext,
+    this.child,
   });
 
   final String label;
   final List<String> events;
   final ValueChanged<BuildContext>? onContext;
+  final Widget? child;
 
   @override
   State<_MixinLifecyclePage> createState() => _MixinLifecyclePageState();
@@ -284,6 +514,79 @@ final class _MixinLifecyclePageState extends State<_MixinLifecyclePage>
   @override
   Widget build(BuildContext context) {
     widget.onContext?.call(context);
-    return Scaffold(body: Text(widget.label));
+    return widget.child ?? Scaffold(body: Text(widget.label));
   }
+}
+
+Future<void> _mountManagedApp(
+  WidgetTester tester, {
+  required Widget home,
+  Widget? detail,
+  CCNavigationHost? host,
+}) async {
+  final destinations = {'/': home, if (detail != null) '/detail': detail};
+  final definitions = {
+    for (final path in destinations.keys)
+      path: CCRouteDefinition<String, void>(
+        routeId: path == '/' ? 'lifecycle.home' : 'lifecycle.detail',
+        patterns: [CCPathPattern(path, primary: true)],
+        codec: const _LifecycleCodec(),
+      ),
+  };
+  CCRouterHost.initialize(
+    hostAssembly: CCHostAssembly.fromComponents(
+      components: [
+        CCComponentManifest(
+          id: 'lifecycle',
+          version: '1.0.0',
+          registrar: _LifecycleRegistrar(definitions.values),
+        ),
+      ],
+      routeCatalog: CCFlutterRouteCatalog(
+        [
+          for (final MapEntry(:key, :value) in destinations.entries)
+            CCFlutterRouteDestination.fromDefinition(
+              definition: definitions[key]!,
+              builder: (_) => value,
+            ),
+        ],
+        componentVersions: const {'lifecycle': '1.0.0'},
+      ),
+    ),
+  );
+  await tester.pumpWidget(CCManagedRouterApp(host: host));
+  await tester.pumpAndSettle();
+}
+
+final class _LifecycleDetailIntent implements CCRouteIntent<void> {
+  const _LifecycleDetailIntent();
+
+  @override
+  String get routeId => 'lifecycle.detail';
+
+  @override
+  String get arguments => '';
+}
+
+final class _LifecycleRegistrar implements CCComponentRegistrar {
+  const _LifecycleRegistrar(this.definitions);
+
+  final Iterable<CCRouteDefinition<String, void>> definitions;
+
+  @override
+  void register(CCRegistry registry) {
+    for (final definition in definitions) {
+      registry.registerRoute(definition);
+    }
+  }
+}
+
+final class _LifecycleCodec implements CCRouteCodec<String> {
+  const _LifecycleCodec();
+
+  @override
+  String decode(CCRouteCodecValues input) => '';
+
+  @override
+  CCRouteCodecValues encode(String arguments) => CCRouteCodecValues();
 }

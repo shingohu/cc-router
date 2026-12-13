@@ -698,7 +698,7 @@ abstract final class CCRouterHostBinding {
     return _CCRouteServiceBinding(
       navigationId: payload.navigationId,
       runtimeIdentity: payload.runtimeIdentity,
-      child: child,
+      child: _CCPageLifecycleRouteBinding(child: child),
     );
   }
 
