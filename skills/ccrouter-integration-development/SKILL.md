@@ -927,6 +927,9 @@ the Service Contract.
   Feature pages must not inspect this Host-only stack state. Context-scoped `push`, `go`, `pop`,
   `maybePop`, and `canPop` are resolved before dispatch, so left/right pane
   navigation does not depend on focus timing.
+  Focus-only changes and reselection of the current branch with unchanged
+  Outlet visibility update the Back target without rebuilding the Shell. Use
+  Host UI state for any visual feedback on reselection.
   Keep inactive branches mounted (for example in an `IndexedStack`) when their
   Widget State must survive tab changes. Unmounting preserves logical Entries,
   results and Route Scopes, but disposed Widget State does not restore.

@@ -125,8 +125,10 @@ final class CCManagedShellScope {
 
   /// Makes [outlet] the foreground branch of a stateful Shell.
   ///
-  /// The operation preserves every branch stack. Calling this for a
-  /// single-Navigator Shell or an unknown Outlet throws.
+  /// The operation preserves every branch stack. Reselecting the current
+  /// branch updates the Back target without rebuilding the Shell when its
+  /// visible Outlets stay the same. Calling this for a single-Navigator Shell
+  /// or an unknown Outlet throws.
   void activateOutlet(String outlet) => _activateOutlet(outlet);
 }
 
@@ -602,7 +604,7 @@ final class CCManagedNavigationAdapter
     );
   }
 
-  /// Current state revision used by Router and focused tests.
+  /// Current logical navigation revision, including Back focus changes.
   int get revision => _state.revision;
 
   /// Current managed request order without exposing mutable Store entries.
@@ -1728,9 +1730,9 @@ final class CCManagedNavigationAdapter
   void _focusOutlet(String outlet) {
     if (_disposed || _state.focusedOutlet == outlet) return;
     if (!_host.containsOutlet(outlet)) return;
-    _state = _copyState(entries: _state.entries, focusedOutlet: outlet);
+    _state = _CCManagedNavigationState.withFocus(_state, outlet);
     _predictiveBackBridge?.invalidateInactiveOutlets();
-    _notifyStateListeners();
+    _emitVisibleOutlets();
   }
 
   /// Activates one stateful Shell branch while preserving every branch Stack.
@@ -1744,17 +1746,30 @@ final class CCManagedNavigationAdapter
         'Managed Shell "$shellId" cannot activate Outlet "$outlet".',
       );
     }
-    final activeOutlets = {..._state.activeOutletsByShell, shellId: outlet};
-    _state = _copyState(
-      entries: _state.entries,
-      focusedOutlet: outlet,
-      visibleOutlets: _hasExplicitVisibleOutlets
-          ? _state.visibleOutlets
-          : {outlet},
-      activeOutletsByShell: activeOutlets,
-    );
+    final layoutChanged =
+        _state.activeOutletsByShell[shellId] != outlet ||
+        (!_hasExplicitVisibleOutlets &&
+            (_state.visibleOutlets.length != 1 ||
+                !_state.visibleOutlets.contains(outlet)));
+    _state = layoutChanged
+        ? _copyState(
+            entries: _state.entries,
+            focusedOutlet: outlet,
+            visibleOutlets: _hasExplicitVisibleOutlets
+                ? _state.visibleOutlets
+                : {outlet},
+            activeOutletsByShell: {
+              ..._state.activeOutletsByShell,
+              shellId: outlet,
+            },
+          )
+        : _CCManagedNavigationState.withFocus(_state, outlet);
     _predictiveBackBridge?.invalidateInactiveOutlets();
-    _notifyStateListeners();
+    if (layoutChanged) {
+      _notifyStateListeners();
+    } else {
+      _emitVisibleOutlets();
+    }
     final entries = _entriesForOutlet(outlet);
     final top = entries.isEmpty ? null : entries.last;
     _emit(
@@ -2347,14 +2362,27 @@ final class _CCManagedNavigationState {
     required this.focusedOutlet,
     required Set<String> visibleOutlets,
     required Map<String, String> activeOutletsByShell,
-  }) : shellAnchors = Map.unmodifiable(shellAnchors),
+  }) : projectionRevision = revision,
+       shellAnchors = Map.unmodifiable(shellAnchors),
        entries = List.unmodifiable(entries),
        visibleOutlets = Set.unmodifiable(visibleOutlets),
        activeOutletsByShell = Map.unmodifiable(activeOutletsByShell);
 
+  /// Advances the Back selection while sharing the immutable layout snapshot.
+  _CCManagedNavigationState.withFocus(
+    _CCManagedNavigationState previous,
+    this.focusedOutlet,
+  ) : revision = previous.revision + 1,
+      projectionRevision = previous.projectionRevision,
+      entries = previous.entries,
+      shellAnchors = previous.shellAnchors,
+      visibleOutlets = previous.visibleOutlets,
+      activeOutletsByShell = previous.activeOutletsByShell;
+
   /// Creates the unattached empty state.
   const _CCManagedNavigationState.empty()
     : revision = 0,
+      projectionRevision = 0,
       entries = const [],
       shellAnchors = const {},
       focusedOutlet = 'root',
@@ -2363,6 +2391,9 @@ final class _CCManagedNavigationState {
 
   /// Monotonic version incremented for every committed mutation.
   final int revision;
+
+  /// Most recent revision that can change the Navigator Page projection.
+  final int projectionRevision;
 
   /// Managed root Entries in bottom-to-top order.
   final List<_CCManagedEntry> entries;
@@ -2935,7 +2966,7 @@ final class _CCManagedNavigatorRendererState
       return pages;
     }
     final adapter = widget.adapter;
-    final revision = adapter.revision;
+    final revision = adapter._state.projectionRevision;
     final reuseForDismissal =
         _observer._popupDismissal?.canReuseAt(revision) == true ||
         widget.shellDismissal?.canReuseAt(revision) == true;
@@ -3423,7 +3454,7 @@ final class _CCManagedNavigatorObserver extends NavigatorObserver {
     if (_retired) return;
     if (route is PopupRoute<dynamic> && foreignEntries.containsKey(route)) {
       final dismissal = _CCManagedPopupDismissal(
-        adapter.revision,
+        adapter._state.projectionRevision,
         revealedShell:
             outlet == 'root' && previousRoute?.settings is _CCManagedShellPage
             ? WeakReference(previousRoute!)

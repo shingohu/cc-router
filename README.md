@@ -911,6 +911,9 @@ Stateful Shell 的 Host 在分支点击时先读取 `shell.hasEntries(outlet)`�
 Stack 和 Widget State；重选当前分支时可再 `go` 到根页。`hasEntries` 是 Host Shell
 lazy-init/reselect 策略，不是业务页面查询导航栈的接口。
 
+仅切换返回焦点，或在可见 Outlet 不变时重选当前分支，会直接更新返回目标。需要在重选时
+更新 UI 的 Host 可以在点击回调里更新自己的状态。
+
 自定义 Host Adapter 构建页面时必须直接消费 `CCNavigationRequest.pathParameters`。该不可变
 快照由 Runtime 的实际命中 Pattern 或 typed Codec 产生，能保留 URI alias、Regex 与约束语义；
 Adapter 不应基于 primary pattern 再次解析 `request.uri`。
