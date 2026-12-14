@@ -148,6 +148,14 @@ Covering a Managed page with a PopupRoute and then dismissing it delivers
 `onPageHide` and `onPageShow` without rebuilding the subscriber through the
 lifecycle binding. Foreign PageRoutes can still rebuild when Flutter reports
 route status changes. Subscribers inside the PopupRoute remain inert.
+When a custom Host reparents a `bindRouteEntry` subtree with a `GlobalKey`,
+its State is retained as the subtree moves into a PopupRoute and back out.
+
+When a foreign PopupRoute dismissal redraws an unchanged navigation state,
+the popup's Navigator reuses its mounted Pages and their destination Widgets
+for that frame. A root popup can also reveal a Shell Route, whose child
+Outlets can reuse their Pages. An independent Outlet rebuild runs its
+destination builders, as does a navigation update.
 
 ### Development Diagnostics
 

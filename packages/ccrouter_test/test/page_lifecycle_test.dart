@@ -5,6 +5,87 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  testWidgets(
+    'bound subtree preserves State across a PageRoute and PopupRoute',
+    (tester) async {
+      addTearDown(CCRouterHost.shutdown);
+      CCRouterHost.initialize(
+        hostAssembly: CCHostAssembly.fromComponents(components: const []),
+      );
+      final host = CCNavigationHost(id: 'lifecycle.reparent');
+      final inPopup = ValueNotifier(false);
+      addTearDown(inPopup.dispose);
+      final events = <String>[];
+      final subtree = KeyedSubtree(
+        key: GlobalKey(),
+        child: CCRouterHostBinding.bindRouteEntry(
+          payload: CCRouterHostBinding.encodeNavigationPayload(
+            CCNavigationRequest(
+              navigationId: 'bound-page',
+              operation: CCNavigationOperation.push,
+              routeId: 'lifecycle.bound',
+              uri: Uri.parse('/bound'),
+              arguments: Object(),
+              presentation: const CCPagePresentation(),
+              origin: CCNavigationOrigin.internal,
+              openMode: null,
+            ),
+          ),
+          child: _MixinLifecyclePage(
+            label: 'bound',
+            events: events,
+            child: const SizedBox.shrink(),
+          ),
+        ),
+      );
+      Widget slot({required bool popup}) => ValueListenableBuilder<bool>(
+        valueListenable: inPopup,
+        child: subtree,
+        builder: (_, selected, child) =>
+            selected == popup ? child! : const SizedBox.shrink(),
+      );
+
+      await tester.pumpWidget(
+        CCRouterApp(
+          host: host,
+          child: MaterialApp(
+            navigatorKey: host.navigatorKey,
+            navigatorObservers: [
+              LifecycleTestObserver(hostId: host.id, outlet: 'root'),
+            ],
+            home: slot(popup: false),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final page = find.byType(_MixinLifecyclePage);
+      final state = tester.state(page);
+      expect(events, ['bound:show']);
+
+      final dialog = showDialog<void>(
+        context: state.context,
+        builder: (_) => AlertDialog(content: slot(popup: true)),
+      );
+      await tester.pumpAndSettle();
+      expect(events, ['bound:show', 'bound:hide']);
+
+      inPopup.value = true;
+      await tester.pumpAndSettle();
+      expect(tester.state(page), same(state));
+      expect(events, ['bound:show', 'bound:hide']);
+
+      inPopup.value = false;
+      await tester.pumpAndSettle();
+      expect(tester.state(page), same(state));
+      expect(events, ['bound:show', 'bound:hide']);
+
+      host.navigatorKey.currentState!.pop();
+      await tester.pumpAndSettle();
+      await dialog;
+      expect(events, ['bound:show', 'bound:hide', 'bound:show']);
+    },
+  );
+
   testWidgets('dialog preserves managed lifecycle subscribers without builds', (
     tester,
   ) async {

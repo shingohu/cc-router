@@ -1572,6 +1572,10 @@ CCPageLifecycleListener(
 `PageShow/PageHide` 表示 PageRoute 是否为其 active Outlet 的当前主 Route，不代表物理像素是否仍可见。Widget 创建与销毁仍使用 Flutter `initState/dispose`。资源所有权不要交给曝光回调；页面实例资源应使用 Route Service。
 
 弹窗覆盖 Managed 页面时触发 `onPageHide`，关闭弹窗后触发 `onPageShow`。生命周期订阅本身不会在这两个时点安排 Mixin 或 Listener 重建。应用自行创建的外部 `PageRoute` 继续通过 Flutter 路由状态绑定订阅。
+自定义 Host 使用 Flutter `GlobalKey` 将 `bindRouteEntry` 包裹的同一子树移入弹窗或移回页面时，子树保留原有 State，并随实际所在路由重新绑定生命周期订阅。
+
+外部弹窗关闭触发重绘时，弹窗所在的 Managed Navigator 在导航状态未变化的条件下复用当前 `Page` 和正文。根弹窗露出 Shell 时，只有该 Shell 内的 Outlet 同时适用复用。独立 Outlet 的重建照常执行目标 builder。
+普通 Push、Pop 和 `replace` 仍按各自的导航状态执行目标 builder。
 
 原生 Managed 的普通 Pop 在逻辑移除时完成结果并移出 active Entries，正文与 Route Scope
 保留到 Flutter 退场结束，支持动画期间的 Widget 重建。精确 `close` 和 foreign Popup 下的
