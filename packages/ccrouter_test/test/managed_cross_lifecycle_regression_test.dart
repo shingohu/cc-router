@@ -116,6 +116,8 @@ Future<Harness> mount(
   bool panes = false,
   bool shell = false,
   Guard? guard,
+  Widget Function(String id)? buildDestination,
+  Listenable? rebuildRightOutlet,
 }) async {
   CCRouterHost.initialize(
     hostAssembly: CCHostAssembly.fromComponents(
@@ -146,18 +148,23 @@ Future<Harness> mount(
         ])
           CCFlutterRouteDestination.fromDefinition(
             definition: def,
-            builder: (values) => Builder(
-              builder: (context) {
-                final id = values.path['id'] ?? 'home';
-                h.contexts[id] = context;
-                ModalRoute.of(context);
-                h.resources[id] = CCRouter.routeService<Resource>(context);
-                return Scaffold(
-                  appBar: AppBar(title: Text('title-$id')),
-                  body: Text('probe-$id'),
-                );
-              },
-            ),
+            builder: (values) {
+              final id = values.path['id'] ?? 'home';
+              return buildDestination?.call(id) ??
+                  Builder(
+                    builder: (context) {
+                      h.contexts[id] = context;
+                      ModalRoute.of(context);
+                      h.resources[id] = CCRouter.routeService<Resource>(
+                        context,
+                      );
+                      return Scaffold(
+                        appBar: AppBar(title: Text('title-$id')),
+                        body: Text('probe-$id'),
+                      );
+                    },
+                  );
+            },
           ),
       ],
       componentVersions: const {'probe': '1.0.0'},
@@ -187,6 +194,7 @@ Future<Harness> mount(
         ),
     ],
   );
+  Widget pane(String side) => CCManagedOutlet(backend: h.backend, outlet: side);
   await tester.pumpWidget(
     CCRouterApp.managed(
       backend: h.backend,
@@ -205,10 +213,12 @@ Future<Harness> mount(
                         for (final side
                             in reverse ? ['right', 'left'] : ['left', 'right'])
                           Expanded(
-                            child: CCManagedOutlet(
-                              backend: h.backend,
-                              outlet: side,
-                            ),
+                            child: side == 'right' && rebuildRightOutlet != null
+                                ? ListenableBuilder(
+                                    listenable: rebuildRightOutlet,
+                                    builder: (_, _) => pane(side),
+                                  )
+                                : pane(side),
                           ),
                     ],
                   ),
@@ -230,6 +240,38 @@ void ignore(Future<Object?> result) {
   unawaited(result.then<void>((_) {}, onError: (Object _, StackTrace __) {}));
 }
 
+final class _ProjectionProbe {
+  final key = GlobalKey<_ProjectionPageState>();
+  final events = <String>[];
+  int destinationBuilds = 0;
+  int bodyBuilds = 0;
+}
+
+final class _ProjectionPage extends StatefulWidget {
+  _ProjectionPage(this.id, this.probe) : super(key: probe.key);
+
+  final String id;
+  final _ProjectionProbe probe;
+
+  @override
+  State<_ProjectionPage> createState() => _ProjectionPageState();
+}
+
+final class _ProjectionPageState extends State<_ProjectionPage>
+    with CCPageLifecycleMixin<_ProjectionPage> {
+  @override
+  void onPageShow() => widget.probe.events.add('show');
+
+  @override
+  void onPageHide() => widget.probe.events.add('hide');
+
+  @override
+  Widget build(BuildContext context) {
+    widget.probe.bodyBuilds++;
+    return Text(widget.id);
+  }
+}
+
 WeakReference<Route<dynamic>> pushWeakPopup(BuildContext context) {
   final route = DialogRoute<void>(
     context: context,
@@ -239,8 +281,242 @@ WeakReference<Route<dynamic>> pushWeakPopup(BuildContext context) {
   return WeakReference<Route<dynamic>>(route);
 }
 
+Future<WeakReference<Object>> showPageWithTrackedArguments(
+  WidgetTester tester,
+  CCManagedNavigationAdapter adapter,
+) async {
+  final arguments = Object();
+  await adapter.navigate(
+    CCNavigationRequest(
+      navigationId: 'tracked-arguments',
+      operation: CCNavigationOperation.go,
+      routeId: 'probe.detail',
+      uri: Uri.parse('/detail/tracked'),
+      arguments: arguments,
+      presentation: const CCPagePresentation(),
+      origin: CCNavigationOrigin.internal,
+      openMode: null,
+      pathParameters: const {'id': 'tracked'},
+    ),
+  );
+  await tester.pumpAndSettle();
+  return WeakReference(arguments);
+}
+
 void main() {
+  for (final target in ['root', 'shell-local', 'shell-root']) {
+    final shell = target != 'root';
+    final outlet = shell ? 'left' : 'root';
+    testWidgets('retained $target Pages are reused when a dialog closes', (
+      tester,
+    ) async {
+      final probes = <String, _ProjectionProbe>{};
+      final h = await mount(
+        tester,
+        shell: shell,
+        buildDestination: (id) {
+          final probe = probes.putIfAbsent(id, _ProjectionProbe.new);
+          probe.destinationBuilds++;
+          return _ProjectionPage(id, probe);
+        },
+      );
+      CCRouteIntent<String> intent(String id) =>
+          shell ? PaneIntent(outlet, id) : Intent(id);
+
+      final firstResult = CCRouter.navigator.push(intent('first'));
+      await tester.pumpAndSettle();
+      final secondResult = CCRouter.navigator.push(intent('second'));
+      await tester.pumpAndSettle();
+      final retained = [probes['first']!, probes['second']!];
+      final top = retained.last;
+      final state = top.key.currentState!;
+      final navigator = h.backend.host.navigatorKeyFor(outlet).currentState!;
+      final entry = CCRouter.routeEntryHandleOf(state.context);
+      expect(entry, isNotNull);
+
+      for (final close in ['system', 'runtime', 'navigator']) {
+        BuildContext? dialogContext;
+        top.events.clear();
+        final dialog = showDialog<void>(
+          context: state.context,
+          useRootNavigator: target != 'shell-local',
+          builder: (context) {
+            dialogContext = context;
+            return const AlertDialog(title: Text('cover top page'));
+          },
+        );
+        await tester.pumpAndSettle();
+        final pages = List.of(navigator.widget.pages);
+        expect(top.events, ['hide']);
+        for (final probe in retained) {
+          probe.destinationBuilds = 0;
+          probe.bodyBuilds = 0;
+        }
+
+        switch (close) {
+          case 'system':
+            expect(await tester.binding.handlePopRoute(), isTrue);
+          case 'runtime':
+            final outcome = await CCRouter.navigator.maybePopOutcome(
+              trigger: CCPopTrigger.system,
+            );
+            expect(outcome.removedEntryOwner, CCPopRemovedEntryOwner.foreign);
+          case 'navigator':
+            Navigator.of(dialogContext!).pop();
+        }
+        await tester.pump();
+        for (final probe in retained) {
+          expect(probe.destinationBuilds, 0, reason: '$close destination');
+          expect(probe.bodyBuilds, 0, reason: '$close page body');
+        }
+        await tester.pumpAndSettle();
+        await dialog;
+        for (final probe in retained) {
+          expect(probe.destinationBuilds, 0, reason: '$close after animation');
+          expect(probe.bodyBuilds, 0, reason: '$close after animation');
+        }
+        expect(navigator.widget.pages, orderedEquals(pages.map(same)));
+        expect(top.key.currentState, same(state));
+        expect(CCRouter.routeEntryHandleOf(state.context), same(entry));
+        expect(top.events, ['hide', 'show']);
+      }
+
+      final previousPage = navigator.widget.pages.last;
+      final replacement = CCRouter.navigator.replace(intent('updated'));
+      await tester.pumpAndSettle();
+      expect(find.text('updated'), findsOneWidget);
+      expect(probes['updated']!.destinationBuilds, 1);
+      expect(navigator.widget.pages.last, isNot(same(previousPage)));
+      expect(await secondResult, isNull);
+      CCRouter.navigator.pop(
+        context: probes['updated']!.key.currentContext!,
+        result: 'updated',
+      );
+      await tester.pumpAndSettle();
+      expect(await replacement, 'updated');
+      CCRouter.navigator.pop(
+        context: probes['first']!.key.currentContext!,
+        result: 'first',
+      );
+      await tester.pumpAndSettle();
+      expect(await firstResult, 'first');
+    });
+  }
+
   tearDown(CCRouterHost.shutdown);
+
+  testWidgets('left popup dismissal preserves an independent right update', (
+    tester,
+  ) async {
+    final rightUpdate = ValueNotifier(0);
+    addTearDown(rightUpdate.dispose);
+    final rightRevisions = <int>[];
+    final h = await mount(
+      tester,
+      panes: true,
+      rebuildRightOutlet: rightUpdate,
+      buildDestination: (id) {
+        if (id != 'R1') return Text(id);
+        rightRevisions.add(rightUpdate.value);
+        return Text('right revision ${rightUpdate.value}');
+      },
+    );
+    ignore(CCRouter.navigator.push(const PaneIntent('left', 'L1')));
+    ignore(CCRouter.navigator.push(const PaneIntent('right', 'R1')));
+    await tester.pumpAndSettle();
+
+    rightRevisions.clear();
+    rightUpdate.value++;
+    await tester.pumpAndSettle();
+    expect(rightRevisions, contains(1));
+
+    final left = h.backend.host.navigatorKeyFor('left').currentState!;
+    final dialog = showDialog<void>(
+      context: tester.element(find.text('L1')),
+      useRootNavigator: false,
+      builder: (_) => const AlertDialog(title: Text('left dialog')),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('left dialog'), findsOneWidget);
+    final revision = h.backend.adapter.revision;
+    rightRevisions.clear();
+
+    left.pop();
+    rightUpdate.value++;
+    await tester.pump();
+    expect(h.backend.adapter.revision, revision);
+    expect(rightRevisions, contains(2));
+    await tester.pumpAndSettle();
+    await dialog;
+    expect(find.text('left dialog'), findsNothing);
+  });
+
+  testWidgets('ordinary Push and Pop still rebuild retained destinations', (
+    tester,
+  ) async {
+    var homeTitle = 'before push';
+    await mount(
+      tester,
+      buildDestination: (id) => Text(id == 'home' ? homeTitle : id),
+    );
+    expect(find.text('before push'), findsOneWidget);
+
+    homeTitle = 'after push';
+    final result = CCRouter.navigator.push(const Intent('cover'));
+    await tester.pumpAndSettle();
+    expect(find.text('after push', skipOffstage: false), findsOneWidget);
+
+    homeTitle = 'after pop';
+    CCRouter.navigator.pop<String>(result: 'cover closed');
+    await tester.pumpAndSettle();
+    expect(await result, 'cover closed');
+    expect(find.text('after pop'), findsOneWidget);
+  });
+
+  testWidgets('a managed Push takes effect in the popup dismissal frame', (
+    tester,
+  ) async {
+    var homeTitle = 'before push';
+    await mount(
+      tester,
+      buildDestination: (id) => Text(id == 'home' ? homeTitle : id),
+    );
+    final context = tester.element(find.text('before push'));
+    final dialog = showDialog<void>(
+      context: context,
+      builder: (_) => const AlertDialog(title: Text('cover home')),
+    );
+    await tester.pumpAndSettle();
+
+    expect(await tester.binding.handlePopRoute(), isTrue);
+    await dialog;
+    homeTitle = 'after push';
+    final result = CCRouter.navigator.push(const Intent('pushed'));
+    await tester.pumpAndSettle();
+    expect(find.text('pushed'), findsOneWidget);
+    expect(find.text('after push', skipOffstage: false), findsOneWidget);
+
+    CCRouter.navigator.pop<String>(result: 'closed');
+    await tester.pumpAndSettle();
+    expect(await result, 'closed');
+  });
+
+  testWidgets('shutdown releases route arguments without a renderer frame', (
+    tester,
+  ) async {
+    final h = await mount(tester, buildDestination: Text.new);
+    final arguments = await showPageWithTrackedArguments(
+      tester,
+      h.backend.adapter,
+    );
+    expect(arguments.target, isNotNull);
+    await CCRouterHost.shutdown();
+    await tester.runAsync(
+      () => forceGC(fullGcCycles: 3, timeout: const Duration(seconds: 20)),
+    );
+    expect(arguments.target, isNull);
+  });
+
   testWidgets(
     'same-frame pane reparent preserves live popup and native Guard',
     (tester) async {

@@ -806,6 +806,13 @@ the Service Contract.
   On Managed pages, opening and closing a covering PopupRoute delivers
   `onPageHide` and `onPageShow` without scheduling a rebuild from the lifecycle
   subscription. Foreign PageRoutes continue to bind through Flutter route status.
+  A custom Host can reparent a subtree wrapped by `bindRouteEntry` between a
+  PageRoute and a PopupRoute with a Flutter `GlobalKey`. The subtree keeps its
+  State and lifecycle subscriptions follow the new enclosing Route.
+  During a foreign popup dismissal frame with unchanged navigation state, the
+  popup's Navigator and any Outlets inside the Shell Route revealed by a root
+  popup can reuse retained Pages. Independent Outlet rebuilds run their own
+  destination builders. Push, Pop and replace project from updated state.
 - Use Route Service for page-instance resources that must survive PageHide and be disposed only after the exact managed RouteEntry is removed.
   Every sync/async and optional lookup validates the owning Runtime generation;
   foreign payloads and old mounted pages cannot borrow current resources by

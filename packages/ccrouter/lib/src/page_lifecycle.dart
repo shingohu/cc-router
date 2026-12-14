@@ -331,12 +331,13 @@ final class _CCPageLifecycleRouteBinding extends StatelessWidget {
   final Widget child;
 
   @override
-  /// Publishes an identity only when Flutter encloses the content in a PageRoute.
+  /// Keeps the Scope in place when the bound subtree moves between Routes.
   Widget build(BuildContext context) {
     final route = ModalRoute.of(context);
-    return route is PageRoute<dynamic>
-        ? _CCPageLifecycleRouteScope(route: route, child: child)
-        : child;
+    return _CCPageLifecycleRouteScope(
+      route: route is PageRoute<dynamic> ? route : null,
+      child: child,
+    );
   }
 }
 
@@ -345,8 +346,8 @@ final class _CCPageLifecycleRouteScope extends InheritedWidget {
   /// Provides [route] for lifecycle consumers in this route's Navigator.
   const _CCPageLifecycleRouteScope({required this.route, required super.child});
 
-  /// Route instance used by the Host ledger to dispatch lifecycle callbacks.
-  final PageRoute<dynamic> route;
+  /// Exact enclosing PageRoute, or null for content outside a PageRoute.
+  final PageRoute<dynamic>? route;
 
   /// Resolves the scoped Route only within the Navigator that owns it.
   ///
@@ -355,11 +356,11 @@ final class _CCPageLifecycleRouteScope extends InheritedWidget {
   static PageRoute<dynamic>? maybeRouteOf(BuildContext context) {
     final scope = context
         .dependOnInheritedWidgetOfExactType<_CCPageLifecycleRouteScope>();
-    if (scope == null ||
-        !identical(scope.route.navigator, Navigator.maybeOf(context))) {
+    final route = scope?.route;
+    if (route == null || !identical(route.navigator, Navigator.maybeOf(context))) {
       return null;
     }
-    return scope.route;
+    return route;
   }
 
   @override
