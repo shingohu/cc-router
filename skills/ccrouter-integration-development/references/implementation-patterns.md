@@ -356,6 +356,10 @@ initialize an empty branch, activate a retained branch without navigation, and
 reserve Go reset for explicit reselection.
 This is Host policy and never a feature stack-query API.
 
+Changing only the Back focus or reselecting the current branch with unchanged
+Outlet visibility updates the Back target without rerunning the Shell builder.
+Drive visual feedback for reselection from the Host click handler and its state.
+
 Feature packages must not perform these duties.
 
 `CCRouterHost` and `CCHostAssembly` are Host-only exports from

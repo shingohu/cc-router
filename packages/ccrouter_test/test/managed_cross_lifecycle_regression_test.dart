@@ -109,6 +109,8 @@ final class Harness {
   final showRoot = ValueNotifier<bool>(true);
   final reversePanes = ValueNotifier<bool>(false);
   late final CCManagedRouterBackend backend;
+  CCManagedShellScope? shellScope;
+  int shellBuilds = 0;
 }
 
 Future<Harness> mount(
@@ -180,17 +182,21 @@ Future<Harness> mount(
       if (shell)
         CCManagedShellBinding(
           shellId: 'probe.shell',
-          builder: (_, scope) => ValueListenableBuilder<bool>(
-            valueListenable: h.showPanes,
-            builder: (_, show, _) => show
-                ? Row(
-                    children: [
-                      for (final side in ['left', 'right'])
-                        Expanded(child: scope.navigatorFor(side)),
-                    ],
-                  )
-                : const SizedBox.shrink(),
-          ),
+          builder: (_, scope) {
+            h.shellScope = scope;
+            h.shellBuilds++;
+            return ValueListenableBuilder<bool>(
+              valueListenable: h.showPanes,
+              builder: (_, show, _) => show
+                  ? Row(
+                      children: [
+                        for (final side in ['left', 'right'])
+                          Expanded(child: scope.navigatorFor(side)),
+                      ],
+                    )
+                  : const SizedBox.shrink(),
+            );
+          },
         ),
     ],
   );
@@ -327,6 +333,15 @@ void main() {
       await tester.pumpAndSettle();
       final secondResult = CCRouter.navigator.push(intent('second'));
       await tester.pumpAndSettle();
+      if (target == 'shell-local') {
+        ignore(CCRouter.navigator.push(const PaneIntent('right', 'other')));
+        await tester.pumpAndSettle();
+        h.backend.adapter.updateVisibleOutlets(['left', 'right']);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('second'));
+        await tester.pumpAndSettle();
+        expect(h.backend.adapter.focusedOutlet, 'left');
+      }
       final retained = [probes['first']!, probes['second']!];
       final top = retained.last;
       final state = top.key.currentState!;
@@ -404,6 +419,103 @@ void main() {
   }
 
   tearDown(CCRouterHost.shutdown);
+
+  for (final action in ['focus', 'repeat', 'refocus', 'switch']) {
+    testWidgets(
+      'Shell $action rebuilds only when its selected branch changes',
+      (tester) async {
+        final probes = <String, _ProjectionProbe>{};
+        final h = await mount(
+          tester,
+          shell: true,
+          buildDestination: (id) {
+            final probe = probes.putIfAbsent(id, _ProjectionProbe.new);
+            probe.destinationBuilds++;
+            return _ProjectionPage(id, probe);
+          },
+        );
+        for (final intent in [
+          const PaneIntent('left', 'L1'),
+          const PaneIntent('left', 'L2'),
+          const PaneIntent('right', 'R1'),
+        ]) {
+          ignore(CCRouter.navigator.push(intent));
+          await tester.pumpAndSettle();
+        }
+        final adapter = h.backend.adapter;
+        adapter.updateVisibleOutlets(['left', 'right']);
+        await tester.pumpAndSettle();
+        if (action == 'refocus') {
+          await tester.tap(find.text('L2'));
+          await tester.pumpAndSettle();
+          expect(adapter.focusedOutlet, 'left');
+        }
+        expect(h.shellScope!.activeOutlet, 'right');
+        for (final probe in probes.values) {
+          probe.destinationBuilds = 0;
+          probe.bodyBuilds = 0;
+          probe.events.clear();
+        }
+        final previousShellBuilds = h.shellBuilds;
+        final events = <CCNavigationBackendEventKind>[];
+        final unsubscribe = adapter.addBackendEventListener(
+          (event) => events.add(event.kind),
+        );
+        addTearDown(unsubscribe);
+        final beforeBuild = debugOnRebuildDirtyWidget;
+        var routerBuilds = 0;
+        debugOnRebuildDirtyWidget = (element, builtOnce) {
+          beforeBuild?.call(element, builtOnce);
+          if (element.widget is Router) routerBuilds++;
+        };
+        try {
+          if (action == 'focus') {
+            await tester.tap(find.text('L2'));
+          } else {
+            h.shellScope!.activateOutlet(action == 'switch' ? 'left' : 'right');
+          }
+          await tester.pumpAndSettle();
+        } finally {
+          debugOnRebuildDirtyWidget = beforeBuild;
+        }
+
+        final switched = action == 'switch';
+        final focused = action == 'focus' || switched ? 'left' : 'right';
+        expect(adapter.focusedOutlet, focused);
+        expect(adapter.activePopTarget?.navigatorOutlet, focused);
+        expect(adapter.visibleOutlets, {'left', 'right'});
+        expect(h.shellScope!.activeOutlet, switched ? 'left' : 'right');
+        expect(
+          h.backend.routerConfig.routerDelegate.currentConfiguration?.uri.path,
+          switched ? '/left/L2' : '/right/R1',
+        );
+        expect(events, [
+          CCNavigationBackendEventKind.outletsChanged,
+          if (action != 'focus') ...[
+            CCNavigationBackendEventKind.outletActivated,
+            CCNavigationBackendEventKind.outletsChanged,
+          ],
+        ]);
+        expect(probes.values.expand((probe) => probe.events), isEmpty);
+        expect(h.shellBuilds - previousShellBuilds, switched ? 1 : 0);
+        expect(routerBuilds, switched ? 1 : 0);
+        if (!switched) {
+          for (final probe in probes.values) {
+            expect(probe.destinationBuilds, 0);
+            expect(probe.bodyBuilds, 0);
+          }
+        }
+
+        if (action == 'focus') {
+          CCRouter.navigator.pop<String>(result: 'focused');
+          await tester.pumpAndSettle();
+          expect(find.text('L2'), findsNothing);
+          expect(find.text('L1'), findsOneWidget);
+          expect(find.text('R1'), findsOneWidget);
+        }
+      },
+    );
+  }
 
   testWidgets('left popup dismissal preserves an independent right update', (
     tester,
