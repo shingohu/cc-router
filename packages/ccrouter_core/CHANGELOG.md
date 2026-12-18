@@ -2,6 +2,9 @@
 
 ## 0.1.0 - Unreleased
 
+- Match late Managed Back receipts to the original target when removal
+  arrives first, even with diagnostic history disabled.
+
 - Preserve the secure 32-bit Runtime identity range on JavaScript so Host
   initialization and restart work in browser builds.
 

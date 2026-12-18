@@ -6,6 +6,10 @@ import 'package:flutter/widgets.dart';
 /// Generated component code supplies this function after decoding values with
 /// its typed route codec. Navigation backends invoke it only while rendering a
 /// route; business callers should construct generated Intents instead.
+///
+/// A Managed Navigator can reuse a retained Entry's Widget across Push and
+/// Pop. Subscribe to mutable data inside the Widget so updates reach it even
+/// when the destination builder does not run again.
 typedef CCFlutterRouteBuilder = Widget Function(CCRouteCodecValues arguments);
 
 /// Describes one component-owned Flutter destination without backend types.

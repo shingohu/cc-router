@@ -25,6 +25,24 @@
 
 ## Navigation
 
+- For existing Flutter navigation, compare the same stack and route type
+  before and after integration. Check the result and its timing, first-route
+  bubbling, LocalHistory, transitions and gesture cancellation. A successful
+  native `maybePop(result)` must deliver one success to each PopScope/Form
+  listener without an intermediate refusal. A local veto or Guard denial
+  keeps the page. Never repeat an observed native removal with a second Pop.
+- Count builds separately from visibility events. Open and dismiss a popup
+  over a retained native or Managed page. Its lifecycle binding should deliver
+  hide/show once each without causing a rebuild. Check inactive panes as well.
+  Keep normal Flutter dependencies and deliberate Host refreshes working.
+- Check whether a one-time navigation query or dialog creation subscribed the
+  caller to Host, locale, brightness, keyboard or size changes. Exercise
+  explicit Host subscribers separately. Keep reactive page data in the page
+  so a retained destination does not depend on an unrelated Push to refresh.
+- Resize compact → split → compact with semantics enabled. Verify a single
+  Navigator per Outlet, a stable shared pane, correct focus and Back target,
+  and no stale semantics nodes or duplicate keys.
+
 - Does every managed navigation call use `CCRouter.navigator` or the scoped
   `CCNavigator` returned by `CCRouter.navigatorOf(context)`?
 - Does every statically known destination use a generated typed Intent?

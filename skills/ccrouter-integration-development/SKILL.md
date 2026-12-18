@@ -129,8 +129,7 @@ project, and this repository's checkout root only in repository-specific
 examples.
 
 Check SDK declarations and dated verification separately. Runtime/Contracts declare
-Dart `^3.10.0`; Generator and the aggregator require `^3.11.0`, and the repository Demo requires `^3.11.5`. No explicit Flutter minimum
-or independent Dart 3.10 minimum-consumer certification is established. Standard
+Dart `^3.10.0`; Generator and the aggregator require `^3.11.0`, and the repository Demo requires `^3.11.5`. Flutter packages declare `>=3.44.9`. Standalone Dart 3.10 consumers remain unverified. Standard
 Flutter CI and root/Demo FVM select standard `3.47.9` / Dart `3.13.7`.
 The old OHOS SDK cannot resolve the Generator's meta requirement.
 Neither CI configuration nor historical SDK results certify the current source.
@@ -749,6 +748,14 @@ the Service Contract.
   MultiHost receipts preserve the dispatch Host and child's actual Outlet across
   focus changes, unregister and shutdown. Closing a root Popup from a named
   Outlet reports root; never infer removal ownership from the later active Host.
+- Only the selected branch can bubble out of a Shell. An inactive branch
+  can pop its own pages. Local history alone reports no removal even on
+  foreign Routes. Let the framework recheck exit policy if history vanishes.
+- Exact close preserves a native base and covering popups. Do not add a
+  compensating Pop or rebuild an anchor removed by Flutter.
+- A native replacement can keep a Shell Outlet alive after the last Managed
+  Page leaves. A pending Shell Back ends as handled without removal when its
+  selected branch or child changes. Only the actual exit supplies a result.
 - Shell Pop keeps rendered branch content and Scopes through the outer exit
   transition. Re-entry transfers Outlet rendering to the new Shell container;
   the outgoing container cannot mount a second Navigator with the same key.
@@ -840,7 +847,13 @@ the Service Contract.
   actual Host/Outlet/backend identity, independently of global focus. Custom
   multi-Navigator Backends use Host-only `CCNavigationScopedPopGuardBinding`;
   the legacy one-argument binding remains supported.
-- A PopGuard allow decision does not override local `PopScope`/`Form` denial on system back or `maybePop`. Keep the page and its result pending until local policy permits exit; an explicit `pop` after confirmation remains a deliberate application action. Native Managed default opaque iOS pages evaluate the synchronous Guard before an edge swipe: deny stays still, while allow retains Flutter's interactive transition. Cancellation, a declined start, Route removal and Backend disposal close the temporary gate. Custom transitions keep the conservative non-interactive fallback; unguarded pages retain platform gestures.
+- Native `Navigator.maybePop(result)` keeps Flutter first-route bubbling and
+  LocalHistory consumption. Expect a single `PopScope` or `Form` callback for
+  the final exit decision. Do not debounce a synthetic Guard refusal.
+- Existing native Pop, removal and replacement calls on a Managed Navigator
+  synchronize the exiting Entry and its result automatically. Direct removal
+  and replacement bypass Guard checks. Keep async confirmation in the UI.
+- A PopGuard allow decision does not override local `PopScope`/`Form` denial on system back or `maybePop`. Keep the page and its result pending until local policy permits exit; an explicit `pop` after confirmation remains a deliberate application action. Native Managed default opaque iOS pages evaluate the synchronous Guard before an edge swipe: deny stays still, while allow retains Flutter's interactive transition. A swipe eligibility check grants no approval to another Back attempt, even in the same frame. Custom transitions keep the conservative non-interactive fallback; unguarded pages retain platform gestures.
 - System back, ordinary Pop and Cupertino gestures use shared coordination.
   Android predictive-back observation is Host opt-in through Managed
   (`enablePredictiveBack: true`). The Android Host must set
@@ -872,24 +885,39 @@ the Service Contract.
   and never retain callback Route/Context objects in diagnostics.
 - Use `CCNavigationAspect` only for observation and sanitized telemetry. It must not change navigation decisions or synchronously re-enter navigation.
 - Use `CCPageLifecycleMixin` or `CCPageLifecycleListener` for PageShow/PageHide and application foreground/background observation. Use Flutter `initState/dispose` for Widget lifetime.
-  On Managed pages, opening and closing a covering PopupRoute delivers
+  On observed Managed and foreign PageRoutes, opening and closing a covering PopupRoute delivers
   `onPageHide` and `onPageShow` without scheduling a rebuild from the lifecycle
-  subscription. Foreign PageRoutes continue to bind through Flutter route status.
+  subscription. Navigation placement reads the current Host once. Host layouts
+  that follow Host replacement should use `CCRouterApp.of` or `maybeOf`.
+  Dialog creation through `CCFlutterRouteFactory` samples the barrier label
+  and color without subscribing the caller to environmental changes.
   A custom Host can reparent a subtree wrapped by `bindRouteEntry` between a
   PageRoute and a PopupRoute with a Flutter `GlobalKey`. The subtree keeps its
   State and lifecycle subscriptions follow the new enclosing Route.
-  During a foreign popup dismissal frame with unchanged navigation state, the
-  popup's Navigator and any Outlets inside the Shell Route revealed by a root
-  popup can reuse retained Pages. Independent Outlet rebuilds run their own
-  destination builders. Push, Pop and replace project from updated state.
+  Managed stacks update independently. A visibility-only change preserves
+  Navigator projections. A Shell updates its layout for branch selection and
+  empty/nonempty changes. A same-frame return to the original layout preserves
+  activation and location notifications. Root dialogs after predictive back
+  cancellation and Shell exits through Pop, root Go or Reset preserve unchanged
+  branch Navigators, including their native pages. A temporary page removed
+  before the next frame can leave the Navigator unchanged. Route creation and
+  gesture probes do not subscribe callers or Host-created Navigators to Theme
+  or ancestor Route changes. Ordinary Push and Pop reuse retained Pages even
+  between root and Shell. A Push in the same Navigator and frame as a foreign
+  popup dismissal also refreshes the Managed page just revealed. Passing a new
+  `CCManagedOutlet` refreshes its destinations and `baseBuilder` even in a
+  navigation frame. New and replacement Entries run their
+  builders. Subscribe to changing data inside the page. Do not rely on a stack
+  change to refresh a captured variable in a destination builder.
 - Use Route Service for page-instance resources that must survive PageHide and be disposed only after the exact managed RouteEntry is removed.
   Every sync/async and optional lookup validates the owning Runtime generation;
   foreign payloads and old mounted pages cannot borrow current resources by
   reusing a Navigation ID. This does not shorten valid outgoing render Scopes.
   Managed startup pages also receive an Entry/Scope. Foreign Routes and a local
   `CCManagedOutlet.baseBuilder` surface do not create their own Managed Scope.
-  Native Managed ordinary exit removes the active Entry and completes its result
-  first, retaining content and its Route Scope until Flutter finishes rendering
+  On native Pop, the Managed Adapter removes the Entry during `didPop`. A
+  subsequent close or replace cannot change the pending `Route.popped` result.
+  The Adapter retains content and its Route Scope until Flutter finishes rendering
   the outgoing Route. Exact close and empty foreign anchors release business
   resources promptly. Shutdown cancels render waits without another frame.
   Custom Backends may implement Host-only `CCNavigationRouteExitBinding`;
@@ -924,6 +952,12 @@ the Service Contract.
   `shell.hasEntries(outlet)` to distinguish lazy initialization from returning
   to a retained branch: initialize an empty branch, activate an existing branch
   without `go`, and reserve root reset for explicit current-branch reselection.
+  Replacing an existing top beneath a root page or another Shell preserves
+  the foreground URL and Back target. Cross-Shell Push still activates the
+  destination. An empty anchor protecting a popup keeps `hasEntries` true so
+  conditional layouts retain the Navigator after an exact close.
+  During Shell exit, the outgoing layout keeps the
+  pre-exit `hasEntries` values until the reverse transition completes.
   Feature pages must not inspect this Host-only stack state. Context-scoped `push`, `go`, `pop`,
   `maybePop`, and `canPop` are resolved before dispatch, so left/right pane
   navigation does not depend on focus timing.
@@ -937,6 +971,10 @@ the Service Contract.
   local base surface. It has no Managed Entry, result, or Route Scope; pushes
   from its Context use that same Outlet and pop back to the surface. Do not add
   a second handwritten Navigator or use this base for Route-scoped resources.
+  When resizing between one and two panes, keep the shared Outlet at a stable
+  position under the same ancestors. Add or remove the secondary pane beside
+  it. [Review the layout and rebuild checks](references/review-checklist.md#navigation)
+  with a live stack and accessibility semantics enabled.
 - Managed declarative Go/Reset/Open-Go and startup/browser reconstruction build
   declared `parentRouteId` chains atomically. Ancestor Codecs decode the child's
   Path/Query without Extra; missing values or inaccessible ancestors reject

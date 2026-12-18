@@ -1,5 +1,7 @@
 # ccrouter
 
+Requires Flutter 3.44.9 or later. Use the Dart SDK bundled with Flutter.
+
 Flutter-facing CCRouter facade for application and component code. Its business
 entry point exposes typed navigation, Service/Command/Event access, Session
 operations, and page lifecycle integration.
@@ -38,6 +40,15 @@ explicit route types take precedence. Optional Android predictive-back Host
 wiring observes Flutter-owned animation and Pop. See the
 [support and lifecycle guide](../../docs/CCRouter-predictive-back.md) for its
 default-off switch, local gates, Theme constraints, and recovery behavior.
+
+Use `CCRouter.navigator.maybePop()` for policy-aware Back. When Flutter
+removes a Managed page directly, the Adapter follows the exact Route and
+forwards its original result. Avoid a second Pop from an observer.
+
+Retained destinations can reuse their content across navigation. Subscribe
+to changing data inside the page. `CCRouter.navigatorOf(context)` reads the
+current Host and Outlet once. Host layouts can use `CCRouterApp.of(context)`
+or `maybeOf(context)` to follow Host changes.
 For typed cross-component local UI, opt in separately to `ccrouter_ui` and its
 [integration guide](../../skills/ccrouter-integration-development/references/ui-fragments.md).
 

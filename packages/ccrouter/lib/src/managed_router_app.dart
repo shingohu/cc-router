@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:ccrouter_contracts/ccrouter_contracts.dart';
 
 import 'facade.dart';
-import 'managed_router.dart';
 import 'route_catalog.dart';
 
 /// Creates one Managed Router Backend for a Host.

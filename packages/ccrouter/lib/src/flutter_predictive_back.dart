@@ -1,4 +1,4 @@
-part of 'flutter_route_factory.dart';
+part of 'facade.dart';
 
 /// Host/Adapter SPI observing default Android Material route gestures.
 ///
@@ -35,6 +35,28 @@ abstract interface class CCFlutterPredictiveBackHandler {
   void onDispose(Route<dynamic> route);
 }
 
+/// Uses the transition selected by the Route's existing Theme dependency.
+bool _supportsPredictiveTransition(ThemeData theme) {
+  final transition = theme.pageTransitionsTheme.builders[theme.platform];
+  return theme.platform == TargetPlatform.android &&
+      (transition.runtimeType == PredictiveBackPageTransitionsBuilder ||
+          transition.runtimeType ==
+              PredictiveBackFullscreenPageTransitionsBuilder);
+}
+
+/// Checks coverage without subscribing any enclosing Navigator, including
+/// Host-created Navigators that have no Managed renderer or observer.
+bool _ancestorsAreCurrentFor(Route<dynamic> route) {
+  var navigator = route.navigator;
+  while (navigator != null) {
+    final ancestor = ModalRoute.of(_CCNavigationLookup(navigator.context));
+    if (ancestor == null) break;
+    if (!ancestor.isCurrent) return false;
+    navigator = ancestor.navigator;
+  }
+  return true;
+}
+
 /// Opt-in Route preserving Flutter's predictive transitions and Pop ownership.
 ///
 /// A policy change during a gesture cancels its preview rather than allowing
@@ -62,18 +84,8 @@ final class _CCPredictiveMaterialPageRoute<T> extends MaterialPageRoute<T> {
   /// Whether Navigator teardown has permanently ended this Route.
   bool _disposed = false;
 
-  /// Whether every enclosing Navigator surface is still its current Route.
-  /// A nested Route's own isCurrent does not detect a root Dialog above it.
-  bool get _ancestorsAreCurrent {
-    var enclosingNavigator = navigator;
-    while (enclosingNavigator != null) {
-      final ancestor = ModalRoute.of(enclosingNavigator.context);
-      if (ancestor == null) break;
-      if (!ancestor.isCurrent) return false;
-      enclosingNavigator = ancestor.navigator;
-    }
-    return true;
-  }
+  /// Updated by Flutter's transition builder without subscribing page content.
+  bool _supportsPreview = false;
 
   /// Keeps the current gesture's owner, or detaches an idle retired observer.
   ///
@@ -104,7 +116,7 @@ final class _CCPredictiveMaterialPageRoute<T> extends MaterialPageRoute<T> {
   /// Leaves system fallback to the covering ancestor surface before a start.
   bool get popGestureEnabled =>
       super.popGestureEnabled &&
-      (_activeHandler == null || _ancestorsAreCurrent);
+      (_activeHandler == null || _ancestorsAreCurrentFor(this));
 
   @override
   /// Registers only the opt-in Route after Flutter installs its controller.
@@ -125,14 +137,8 @@ final class _CCPredictiveMaterialPageRoute<T> extends MaterialPageRoute<T> {
     Animation<double> secondaryAnimation,
     Widget child,
   ) {
-    final theme = Theme.of(context);
-    final transition = theme.pageTransitionsTheme.builders[theme.platform];
-    final supported =
-        theme.platform == TargetPlatform.android &&
-        (transition.runtimeType == PredictiveBackPageTransitionsBuilder ||
-            transition.runtimeType ==
-                PredictiveBackFullscreenPageTransitionsBuilder);
-    if (_tracking && _handler != null && !supported) {
+    _supportsPreview = _supportsPredictiveTransition(Theme.of(context));
+    if (_tracking && _handler != null && !_supportsPreview) {
       final sequence = _gestureSequence;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!_disposed && _tracking && _gestureSequence == sequence) {
@@ -204,7 +210,7 @@ final class _CCPredictiveMaterialPageRoute<T> extends MaterialPageRoute<T> {
           !willHandlePopInternally &&
           popDisposition == RoutePopDisposition.pop &&
           (_handler == null ||
-              (_ancestorsAreCurrent && _handler!.canCommit(this)));
+              (_ancestorsAreCurrentFor(this) && _handler!.canCommit(this)));
     } catch (_) {
       // An unavailable identity or broken policy must fail closed.
     }

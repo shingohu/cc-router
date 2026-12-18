@@ -123,7 +123,8 @@ final class CCNavigationHost {
     return key;
   }
 
-  /// Resolves the registered Outlet containing [context].
+  /// Resolves the registered Outlet without subscribing [context] to Host changes.
+  /// Use [CCRouterApp.of] when a widget must follow Host replacements.
   ///
   /// This is an optional Flutter convenience for call-site navigation in
   /// nested Navigator, Shell, and master-detail layouts. The Context must be
@@ -134,7 +135,9 @@ final class CCNavigationHost {
   /// Route declarations with an explicit non-root placement remain authoritative
   /// when the resolved placement is applied to a navigation request.
   String resolveOutlet(BuildContext context) {
-    final scopedHost = CCRouterApp.maybeOf(context);
+    final scopedHost = context
+        .getInheritedWidgetOfExactType<_CCRouterHostScope>()
+        ?.host;
     if (!identical(scopedHost, this)) {
       throw const CCNavigationOutletResolutionError();
     }
@@ -295,7 +298,7 @@ final class CCRouterApp extends StatefulWidget {
     return host;
   }
 
-  /// Returns the nearest navigation host, or null when no Host is mounted.
+  /// Subscribes to the nearest navigation Host, or returns null if absent.
   static CCNavigationHost? maybeOf(BuildContext context) =>
       context.dependOnInheritedWidgetOfExactType<_CCRouterHostScope>()?.host;
 

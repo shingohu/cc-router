@@ -71,6 +71,11 @@ documentation churn.
 
 ## Flutter Framework Verification
 
+Navigation changes and Flutter SDK upgrades must follow the
+[Flutter Navigator compatibility constraint](docs/CCRouter-route-design.md#flutter-navigator-行为兼容性约束).
+Verify affected behavior against plain Flutter Navigator and document any
+intentional differences introduced by explicit navigation policies.
+
 The Flutter framework regression tests are centralized in the Workspace member
 `packages/ccrouter_test/test/`; `packages/ccrouter/` does not contain a `test/`
 directory. Run the framework suite from the repository root with:

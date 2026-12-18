@@ -1,10 +1,13 @@
 # CCRouter 验证证据索引
 
-更新日期：2026-11-20。这里集中导航验证记录，不替代[当前能力矩阵](../README.md)或
+更新日期：2026-12-18。这里集中导航验证记录，不替代[当前能力矩阵](../README.md)或
 [发布门禁](../CCRouter-release-readiness.md)。每份报告只证明其注明源码、命令、设备和范围；
 旧失败由后续修复报告闭环，不删除失败证据，也不改写历史测试数字。
 
 ## 最新源码自动化证据
+
+[2026-12-18 Navigator 行为与重建范围](../CCRouter-sdk-compatibility.md#2026-12-18-navigator-行为与重建范围)
+记录 main 分支标准 Flutter 与 OHOS Flutter 的框架、Demo、静态分析、失败复跑及隐式依赖重建计数。
 
 [2026-11-20 main 0.4.0 → Flutter 3.47.9 集成](20261120-main-to-flutter347/report.md)：
 在独立集成分支保留现代工具链、平台/Web 修复并合入 main，重新生成 Portable State；

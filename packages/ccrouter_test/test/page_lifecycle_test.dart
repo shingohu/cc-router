@@ -5,6 +5,62 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  testWidgets('Foreign subscribers keep popup events without implicit builds', (
+    tester,
+  ) async {
+    final host = CCNavigationHost(id: 'lifecycle.foreign');
+    final mixin = <String>[], listener = <String>[];
+    final key = GlobalKey();
+    final listenerKey = GlobalKey();
+    var builds = 0;
+    await tester.pumpWidget(
+      CCRouterApp(
+        host: host,
+        child: MaterialApp(
+          navigatorKey: host.navigatorKey,
+          navigatorObservers: [
+            LifecycleTestObserver(hostId: host.id, outlet: 'root'),
+          ],
+          home: _MixinLifecyclePage(
+            key: key,
+            label: 'native',
+            events: mixin,
+            onContext: (_) => builds++,
+            child: CCPageLifecycleListener(
+              key: listenerKey,
+              onPageShow: () => listener.add('show'),
+              onPageHide: () => listener.add('hide'),
+              child: const SizedBox(),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    builds = 0;
+    var listenerBuilds = 0;
+    final original = debugOnRebuildDirtyWidget;
+    debugOnRebuildDirtyWidget = (element, builtOnce) {
+      original?.call(element, builtOnce);
+      if (identical(element, listenerKey.currentContext)) listenerBuilds++;
+    };
+    try {
+      final popup = showDialog<void>(
+        context: key.currentContext!,
+        builder: (_) => const Text('popup'),
+      );
+      await tester.pumpAndSettle();
+      host.navigatorKey.currentState!.pop();
+      await tester.pumpAndSettle();
+      await popup;
+    } finally {
+      debugOnRebuildDirtyWidget = original;
+    }
+    expect(mixin, ['native:show', 'native:hide', 'native:show']);
+    expect(listener, ['show', 'hide', 'show']);
+    expect([builds, listenerBuilds], [0, 0]);
+  });
+
   testWidgets(
     'bound subtree preserves State across a PageRoute and PopupRoute',
     (tester) async {

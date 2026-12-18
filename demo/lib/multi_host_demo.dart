@@ -388,73 +388,68 @@ final class _AdaptiveHostViewState extends State<_AdaptiveHostView> {
             ),
           ),
           const Divider(height: 1),
+          // Keep the list Navigator under the same ancestors while resizing.
+          // Reparenting it between two layouts can leave stale semantics nodes.
           Expanded(
-            child: split
-                ? LayoutBuilder(
-                    builder: (context, constraints) {
-                      const minimumSplitWidth = 600.0;
-                      final splitWidth =
-                          constraints.maxWidth < minimumSplitWidth
-                          ? minimumSplitWidth
-                          : constraints.maxWidth;
-                      return SingleChildScrollView(
-                        scrollDirection: Axis.horizontal,
-                        child: SizedBox(
-                          width: splitWidth,
-                          height: constraints.maxHeight,
-                          child: Row(
-                            children: [
-                              Expanded(
-                                child: CCManagedOutlet(
-                                  backend: widget.backend,
-                                  outlet: demoAdaptiveListOutlet,
-                                  baseBuilder: (_) => _AdaptiveListPane(
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                const minimumSplitWidth = 600.0;
+                final paneWidth =
+                    split && constraints.maxWidth < minimumSplitWidth
+                    ? minimumSplitWidth
+                    : constraints.maxWidth;
+                return SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: SizedBox(
+                    width: paneWidth,
+                    height: constraints.maxHeight,
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: CCManagedOutlet(
+                            backend: widget.backend,
+                            outlet: demoAdaptiveListOutlet,
+                            baseBuilder: (_) => !split && _showCompactDetail
+                                ? _AdaptiveDetailPane(
+                                    item: _selectedItem,
+                                    outletName: demoAdaptiveListOutlet,
+                                    onBack: () => setState(
+                                      () => _showCompactDetail = false,
+                                    ),
+                                  )
+                                : _AdaptiveListPane(
                                     selectedItem: _selectedItem,
                                     onSelected: (item) =>
-                                        _selectItem(item, compact: false),
+                                        _selectItem(item, compact: !split),
                                   ),
-                                ),
-                              ),
-                              if (_simulateHinge)
-                                Container(
-                                  key: const ValueKey('adaptive-hinge'),
-                                  width: 12,
-                                  color: Theme.of(
-                                    context,
-                                  ).colorScheme.surfaceContainerHighest,
-                                )
-                              else
-                                const VerticalDivider(width: 1),
-                              Expanded(
-                                child: CCManagedOutlet(
-                                  backend: widget.backend,
-                                  outlet: demoAdaptiveDetailOutlet,
-                                  baseBuilder: (_) =>
-                                      _AdaptiveDetailPane(item: _selectedItem),
-                                ),
-                              ),
-                            ],
                           ),
                         ),
-                      );
-                    },
-                  )
-                : CCManagedOutlet(
-                    backend: widget.backend,
-                    outlet: demoAdaptiveListOutlet,
-                    baseBuilder: (_) => _showCompactDetail
-                        ? _AdaptiveDetailPane(
-                            item: _selectedItem,
-                            outletName: demoAdaptiveListOutlet,
-                            onBack: () =>
-                                setState(() => _showCompactDetail = false),
-                          )
-                        : _AdaptiveListPane(
-                            selectedItem: _selectedItem,
-                            onSelected: (item) =>
-                                _selectItem(item, compact: true),
+                        if (split) ...[
+                          if (_simulateHinge)
+                            Container(
+                              key: const ValueKey('adaptive-hinge'),
+                              width: 12,
+                              color: Theme.of(
+                                context,
+                              ).colorScheme.surfaceContainerHighest,
+                            )
+                          else
+                            const VerticalDivider(width: 1),
+                          Expanded(
+                            child: CCManagedOutlet(
+                              backend: widget.backend,
+                              outlet: demoAdaptiveDetailOutlet,
+                              baseBuilder: (_) =>
+                                  _AdaptiveDetailPane(item: _selectedItem),
+                            ),
                           ),
+                        ],
+                      ],
+                    ),
                   ),
+                );
+              },
+            ),
           ),
         ],
       );

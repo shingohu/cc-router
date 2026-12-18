@@ -24,23 +24,50 @@ final class Codec implements CCRouteCodec<String> {
       : CCRouteCodecValues(path: {'id': id});
 }
 
-CCRouteDefinition<String, String> definition(bool home) => CCRouteDefinition(
+CCRouteDefinition<String, String> definition(
+  bool home, {
+  CCRoutePresentation presentation = const CCPagePresentation(),
+}) => CCRouteDefinition(
+  presentation: presentation,
   routeId: home ? 'probe.home' : 'probe.detail',
   patterns: [CCPathPattern(home ? '/' : '/detail/:id', primary: true)],
   codec: const Codec(),
 );
 
 final class Registrar implements CCComponentRegistrar {
-  const Registrar({this.includeShell = false});
+  const Registrar({
+    this.includeShell = false,
+    this.separateShells = false,
+    this.presentation = const CCPagePresentation(),
+  });
+  final CCRoutePresentation presentation;
   final bool includeShell;
+  final bool separateShells;
 
   @override
   void register(CCRegistry registry) {
     registry.registerRoute(definition(true));
-    registry.registerRoute(definition(false));
-    registry.registerRoute(paneDefinition('left', shell: includeShell));
-    registry.registerRoute(paneDefinition('right', shell: includeShell));
-    if (includeShell) {
+    registry.registerRoute(definition(false, presentation: presentation));
+    for (final side in ['left', 'right']) {
+      registry.registerRoute(
+        paneDefinition(
+          side,
+          shell: includeShell,
+          separateShells: separateShells,
+        ),
+      );
+      if (separateShells) {
+        registry.registerShell(
+          CCShellDefinition(
+            shellId: 'probe.$side.shell',
+            type: CCShellType.singleNavigator,
+            outlets: [side],
+            initialOutlet: side,
+          ),
+        );
+      }
+    }
+    if (includeShell && !separateShells) {
       registry.registerShell(
         CCShellDefinition(
           shellId: 'probe.shell',
@@ -62,12 +89,17 @@ final class Registrar implements CCComponentRegistrar {
 CCRouteDefinition<String, String> paneDefinition(
   String side, {
   bool shell = false,
+  bool separateShells = false,
 }) => CCRouteDefinition(
   routeId: 'probe.$side',
   patterns: [CCPathPattern('/$side/:id', primary: true)],
   codec: const Codec(),
   placement: CCRoutePlacement(
-    shellId: shell ? 'probe.shell' : null,
+    shellId: separateShells
+        ? 'probe.$side.shell'
+        : shell
+        ? 'probe.shell'
+        : null,
     navigatorOutlet: side,
   ),
 );
@@ -83,11 +115,12 @@ final class PaneIntent implements CCRouteIntent<String> {
 }
 
 final class Guard implements CCPopGuard {
+  bool locked = false;
   final seen = <String>[];
   @override
   CCPopGuardDecision evaluate(CCPopGuardContext context) {
     seen.add(context.entry.routeId);
-    return context.entry.routeId == 'probe.left'
+    return locked || context.entry.routeId == 'probe.left'
         ? const CCPopDeny(code: 'left_locked')
         : const CCPopAllow();
   }
@@ -116,10 +149,18 @@ final class Harness {
 Future<Harness> mount(
   WidgetTester tester, {
   bool panes = false,
+  bool mountOccupiedOnly = false,
   bool shell = false,
+  bool separateShells = false,
   Guard? guard,
+  CCRoutePresentation presentation = const CCPagePresentation(),
+  TargetPlatform platform = TargetPlatform.iOS,
+  bool enablePredictiveBack = false,
   Widget Function(String id)? buildDestination,
+  void Function(BuildContext)? onShellBuild,
   Listenable? rebuildRightOutlet,
+  WidgetBuilder? leftBase,
+  WidgetBuilder? rightBase,
 }) async {
   CCRouterHost.initialize(
     hostAssembly: CCHostAssembly.fromComponents(
@@ -127,7 +168,11 @@ Future<Harness> mount(
         CCComponentManifest(
           id: 'probe',
           version: '1.0.0',
-          registrar: Registrar(includeShell: shell),
+          registrar: Registrar(
+            includeShell: shell,
+            separateShells: separateShells,
+            presentation: presentation,
+          ),
         ),
       ],
     ),
@@ -140,13 +185,14 @@ Future<Harness> mount(
   addTearDown(h.showRoot.dispose);
   addTearDown(h.reversePanes.dispose);
   h.backend = CCManagedRouterBackend(
+    enablePredictiveBack: enablePredictiveBack,
     routeCatalog: CCFlutterRouteCatalog(
       [
         for (final def in [
           definition(true),
-          definition(false),
-          paneDefinition('left', shell: shell),
-          paneDefinition('right', shell: shell),
+          definition(false, presentation: presentation),
+          for (final side in ['left', 'right'])
+            paneDefinition(side, shell: shell, separateShells: separateShells),
         ])
           CCFlutterRouteDestination.fromDefinition(
             definition: def,
@@ -179,10 +225,17 @@ Future<Harness> mount(
       },
     ),
     shellBindings: [
-      if (shell)
+      if (separateShells)
+        for (final side in ['left', 'right'])
+          CCManagedShellBinding(
+            shellId: 'probe.$side.shell',
+            builder: (_, scope) => scope.navigatorFor(side),
+          )
+      else if (shell)
         CCManagedShellBinding(
           shellId: 'probe.shell',
-          builder: (_, scope) {
+          builder: (context, scope) {
+            onShellBuild?.call(context);
             h.shellScope = scope;
             h.shellBuilds++;
             return ValueListenableBuilder<bool>(
@@ -191,7 +244,11 @@ Future<Harness> mount(
                   ? Row(
                       children: [
                         for (final side in ['left', 'right'])
-                          Expanded(child: scope.navigatorFor(side)),
+                          Expanded(
+                            child: !mountOccupiedOnly || scope.hasEntries(side)
+                                ? scope.navigatorFor(side)
+                                : const SizedBox.shrink(),
+                          ),
                       ],
                     )
                   : const SizedBox.shrink(),
@@ -200,12 +257,16 @@ Future<Harness> mount(
         ),
     ],
   );
-  Widget pane(String side) => CCManagedOutlet(backend: h.backend, outlet: side);
+  Widget pane(String side) => CCManagedOutlet(
+    backend: h.backend,
+    outlet: side,
+    baseBuilder: side == 'left' ? leftBase : rightBase,
+  );
   await tester.pumpWidget(
     CCRouterApp.managed(
       backend: h.backend,
       child: MaterialApp.router(
-        theme: ThemeData(platform: TargetPlatform.iOS),
+        theme: ThemeData(platform: platform),
         routerConfig: h.backend.routerConfig,
         builder: panes
             ? (_, child) => ValueListenableBuilder<bool>(
@@ -249,6 +310,9 @@ void ignore(Future<Object?> result) {
 final class _ProjectionProbe {
   final key = GlobalKey<_ProjectionPageState>();
   final events = <String>[];
+  WidgetBuilder? body;
+  int initializations = 0;
+  int updates = 0;
   int destinationBuilds = 0;
   int bodyBuilds = 0;
 }
@@ -266,6 +330,18 @@ final class _ProjectionPage extends StatefulWidget {
 final class _ProjectionPageState extends State<_ProjectionPage>
     with CCPageLifecycleMixin<_ProjectionPage> {
   @override
+  void initState() {
+    super.initState();
+    widget.probe.initializations++;
+  }
+
+  @override
+  void didUpdateWidget(_ProjectionPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    widget.probe.updates++;
+  }
+
+  @override
   void onPageShow() => widget.probe.events.add('show');
 
   @override
@@ -274,7 +350,7 @@ final class _ProjectionPageState extends State<_ProjectionPage>
   @override
   Widget build(BuildContext context) {
     widget.probe.bodyBuilds++;
-    return Text(widget.id);
+    return widget.probe.body?.call(context) ?? Text(widget.id);
   }
 }
 
@@ -563,27 +639,206 @@ void main() {
     expect(find.text('left dialog'), findsNothing);
   });
 
-  testWidgets('ordinary Push and Pop still rebuild retained destinations', (
+  for (final action in ['push', 'pop']) {
+    testWidgets('Host refresh survives a same-frame $action in its Outlet', (
+      tester,
+    ) async {
+      final revision = ValueNotifier(0);
+      addTearDown(revision.dispose);
+      await mount(
+        tester,
+        panes: true,
+        rebuildRightOutlet: revision,
+        buildDestination: (id) =>
+            Text(id == 'R1' ? 'right ${revision.value}' : id),
+      );
+      ignore(CCRouter.navigator.push(const PaneIntent('right', 'R1')));
+      await tester.pumpAndSettle();
+      expect(find.text('right 0'), findsOneWidget);
+
+      if (action == 'push') revision.value++;
+      final cover = CCRouter.navigator.push(const PaneIntent('right', 'R2'));
+      await tester.pumpAndSettle();
+      if (action == 'pop') revision.value++;
+      CCRouter.navigator.pop<String>(
+        context: tester.element(find.text('R2')),
+        result: 'done',
+      );
+      await tester.pumpAndSettle();
+      expect(await cover, 'done');
+      expect(find.text('right 1'), findsOneWidget);
+    });
+  }
+
+  for (final fromShell in [false, true]) {
+    final source = fromShell ? 'shell' : 'root';
+    testWidgets('cross-Navigator Push and Pop retain the $source body', (
+      tester,
+    ) async {
+      final probe = _ProjectionProbe();
+      final id = fromShell ? 'left' : 'home';
+      await mount(
+        tester,
+        shell: true,
+        buildDestination: (key) {
+          if (key != id) return Text(key);
+          probe.destinationBuilds++;
+          return _ProjectionPage(id, probe);
+        },
+      );
+      if (fromShell) {
+        ignore(CCRouter.navigator.push(const PaneIntent('left', 'left')));
+        await tester.pumpAndSettle();
+      }
+      final state = probe.key.currentState!;
+      probe.destinationBuilds = probe.bodyBuilds = 0;
+      probe.events.clear();
+      final target = fromShell
+          ? const Intent('cover')
+          : const PaneIntent('left', 'cover');
+      final result = CCRouter.navigator.push<String>(target);
+      await tester.pumpAndSettle();
+      expect(find.text('cover'), findsOneWidget);
+      expect(probe.events, ['hide']);
+      CCRouter.navigator.pop<String>(result: 'done');
+      await tester.pumpAndSettle();
+      expect(await result, 'done');
+      expect(probe.key.currentState, same(state));
+      expect(probe.events, ['hide', 'show']);
+      expect(probe.destinationBuilds, 0);
+      expect(probe.bodyBuilds, 0);
+    });
+  }
+
+  testWidgets('ordinary Push and Pop preserve a mounted list and its rows', (
     tester,
   ) async {
-    var homeTitle = 'before push';
+    final controller = ScrollController();
+    addTearDown(controller.dispose);
+    var rows = 0;
+    final probe = _ProjectionProbe()
+      ..body = (_) => ListView(
+        controller: controller,
+        itemExtent: 60,
+        children: [
+          for (var i = 0; i < 12; i++)
+            Builder(
+              builder: (_) {
+                rows++;
+                return Text('row $i');
+              },
+            ),
+        ],
+      );
     await mount(
       tester,
-      buildDestination: (id) => Text(id == 'home' ? homeTitle : id),
+      buildDestination: (id) {
+        if (id != 'home') return Text(id);
+        probe.destinationBuilds++;
+        return _ProjectionPage(id, probe);
+      },
     );
-    expect(find.text('before push'), findsOneWidget);
+    controller.jumpTo(60);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('row ', skipOffstage: false), findsNWidgets(12));
+    final state = probe.key.currentState!;
+    final handle = CCRouter.routeEntryHandleOf(state.context)!;
+    final resource = CCRouter.routeService<Resource>(state.context);
+    probe.events.clear();
+    probe.destinationBuilds = 0;
+    probe.updates = 0;
+    probe.bodyBuilds = 0;
+    rows = 0;
 
-    homeTitle = 'after push';
+    void check(String event) {
+      expect(probe.destinationBuilds, 0, reason: '$event destination');
+      expect(probe.updates, 0, reason: '$event didUpdateWidget');
+      expect(probe.bodyBuilds, 0, reason: '$event page body');
+      expect(rows, 0, reason: '$event list rows');
+      expect(probe.events, [event]);
+      expect(probe.initializations, 1);
+      expect(probe.key.currentState, same(state));
+      expect(CCRouter.routeEntryHandleOf(state.context), same(handle));
+      expect(CCRouter.routeService<Resource>(state.context), same(resource));
+      expect(controller.offset, 60);
+    }
+
     final result = CCRouter.navigator.push(const Intent('cover'));
     await tester.pumpAndSettle();
-    expect(find.text('after push', skipOffstage: false), findsOneWidget);
+    expect(find.text('cover'), findsOneWidget);
+    check('hide');
 
-    homeTitle = 'after pop';
-    CCRouter.navigator.pop<String>(result: 'cover closed');
+    probe.events.clear();
+    CCRouter.navigator.pop<String>(result: 'closed');
     await tester.pumpAndSettle();
-    expect(await result, 'cover closed');
-    expect(find.text('after pop'), findsOneWidget);
+    expect(await result, 'closed');
+    check('show');
   });
+
+  testWidgets('retained Outlet content still observes ModalRoute changes', (
+    tester,
+  ) async {
+    var builds = 0;
+    await mount(
+      tester,
+      panes: true,
+      buildDestination: (id) {
+        if (id != 'first') return Text(id);
+        builds++;
+        return Builder(
+          builder: (context) =>
+              Text('current ${ModalRoute.isCurrentOf(context)}'),
+        );
+      },
+    );
+    ignore(CCRouter.navigator.push(const PaneIntent('left', 'first')));
+    await tester.pumpAndSettle();
+    expect(find.text('current true'), findsOneWidget);
+    builds = 0;
+
+    final second = CCRouter.navigator.push(const PaneIntent('left', 'second'));
+    await tester.pumpAndSettle();
+    expect(find.text('current false', skipOffstage: false), findsOneWidget);
+    expect(builds, 0);
+
+    CCRouter.navigator.pop<String>(
+      context: tester.element(find.text('second')),
+      result: 'second',
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('current true'), findsOneWidget);
+    expect(builds, 0);
+    expect(await second, 'second');
+  });
+
+  testWidgets(
+    'retained destinations respond to data changes during Push and Pop',
+    (tester) async {
+      final homeTitle = ValueNotifier('before push');
+      addTearDown(homeTitle.dispose);
+      await mount(
+        tester,
+        buildDestination: (id) => id == 'home'
+            ? ValueListenableBuilder<String>(
+                valueListenable: homeTitle,
+                builder: (_, title, _) => Text(title),
+              )
+            : Text(id),
+      );
+      expect(find.text('before push'), findsOneWidget);
+
+      homeTitle.value = 'after push';
+      final result = CCRouter.navigator.push(const Intent('cover'));
+      await tester.pumpAndSettle();
+      expect(find.text('after push', skipOffstage: false), findsOneWidget);
+
+      homeTitle.value = 'after pop';
+      CCRouter.navigator.pop<String>(result: 'cover closed');
+      await tester.pumpAndSettle();
+      expect(await result, 'cover closed');
+      expect(find.text('after pop'), findsOneWidget);
+    },
+  );
 
   testWidgets('a managed Push takes effect in the popup dismissal frame', (
     tester,
@@ -981,6 +1236,38 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  for (final action in ['close', 'replace']) {
+    testWidgets('native Pop commits before an immediate $action', (
+      tester,
+    ) async {
+      final h = await mount(tester);
+      ignore(CCRouter.navigator.push(const Intent('A')));
+      await tester.pumpAndSettle();
+      final result = CCRouter.navigator.push(const Intent('B'));
+      await tester.pumpAndSettle();
+      final context = h.contexts['B']!;
+      final handle = CCRouter.routeEntryHandleOf(context)!;
+      final service = h.resources['B']!;
+
+      Navigator.of(context).pop('native');
+      if (action == 'close') {
+        final close = await CCRouter.navigator.close(handle, result: 'late');
+        expect(close.status, CCRouteCloseStatus.notFound);
+      } else {
+        ignore(CCRouter.navigator.replace(const Intent('C')));
+      }
+      await tester.pump();
+      expect(await result, 'native');
+      expect(service.disposals, 0);
+      await tester.pumpAndSettle();
+      expect(h.backend.adapter.requests.map((request) => request.arguments), [
+        'home',
+        action == 'close' ? 'A' : 'C',
+      ]);
+      expect(service.disposals, 1);
+    });
+  }
+
   testWidgets('native Pop then shutdown closes Scope without another frame', (
     tester,
   ) async {
@@ -1036,62 +1323,67 @@ void main() {
     expect(navigator.widget.pages, hasLength(1));
     expect(navigator.canPop(), isFalse);
   });
-  testWidgets('ordinary maybePop leaves backend synchronization healthy', (
-    tester,
-  ) async {
-    final backend = CCManagedRouterBackend(
-      routeCatalog: CCFlutterRouteCatalog(
-        [
-          for (final def in [
-            definition(true),
-            definition(false),
-            paneDefinition('left'),
-            paneDefinition('right'),
-          ])
-            CCFlutterRouteDestination.fromDefinition(
-              definition: def,
-              builder: (_) => const Text('sync-probe'),
+  for (final capacity in [0, 1000]) {
+    testWidgets(
+      'maybePop keeps backend synchronized with history capacity $capacity',
+      (tester) async {
+        final backend = CCManagedRouterBackend(
+          routeCatalog: CCFlutterRouteCatalog(
+            [
+              for (final def in [
+                definition(true),
+                definition(false),
+                paneDefinition('left'),
+                paneDefinition('right'),
+              ])
+                CCFlutterRouteDestination.fromDefinition(
+                  definition: def,
+                  builder: (_) => const Text('sync-probe'),
+                ),
+            ],
+            componentVersions: const {'probe': '1.0.0'},
+          ),
+          host: CCNavigationHost(
+            navigatorKeys: {
+              'left': GlobalKey<NavigatorState>(),
+              'right': GlobalKey<NavigatorState>(),
+            },
+          ),
+        );
+        final host = CCRouterTestHost(
+          components: [
+            CCComponentManifest(
+              id: 'probe',
+              version: '1.0.0',
+              registrar: Registrar(),
             ),
-        ],
-        componentVersions: const {'probe': '1.0.0'},
-      ),
-      host: CCNavigationHost(
-        navigatorKeys: {
-          'left': GlobalKey<NavigatorState>(),
-          'right': GlobalKey<NavigatorState>(),
-        },
-      ),
+          ],
+          navigationAdapter: backend.adapter,
+          navigationDiagnosticCapacity: capacity,
+        );
+        host.initialize();
+        addTearDown(host.dispose);
+        addTearDown(backend.dispose);
+        await host.run(() async {
+          await tester.pumpWidget(
+            CCRouterApp(
+              host: backend.host,
+              child: MaterialApp.router(routerConfig: backend.routerConfig),
+            ),
+          );
+          await tester.pumpAndSettle();
+          ignore(CCRouter.navigator.push<String>(const Intent('A')));
+          await tester.pumpAndSettle();
+          final outcome = await CCRouter.navigator.maybePopOutcome();
+          await tester.pumpAndSettle();
+          expect(outcome.removedEntryOwner, CCPopRemovedEntryOwner.managed);
+          expect(host.runtime.desynchronizedBackendHosts, isEmpty);
+          expect(backend.adapter.requests, hasLength(1));
+        });
+      },
     );
-    final host = CCRouterTestHost(
-      components: [
-        CCComponentManifest(
-          id: 'probe',
-          version: '1.0.0',
-          registrar: Registrar(),
-        ),
-      ],
-      navigationAdapter: backend.adapter,
-    );
-    host.initialize();
-    addTearDown(host.dispose);
-    addTearDown(backend.dispose);
-    await host.run(() async {
-      await tester.pumpWidget(
-        CCRouterApp(
-          host: backend.host,
-          child: MaterialApp.router(routerConfig: backend.routerConfig),
-        ),
-      );
-      await tester.pumpAndSettle();
-      ignore(CCRouter.navigator.push<String>(const Intent('A')));
-      await tester.pumpAndSettle();
-      final outcome = await CCRouter.navigator.maybePopOutcome();
-      await tester.pumpAndSettle();
-      expect(outcome.removedEntryOwner, CCPopRemovedEntryOwner.managed);
-      expect(host.runtime.desynchronizedBackendHosts, isEmpty);
-      expect(backend.adapter.requests, hasLength(1));
-    });
-  });
+  }
+
   testWidgets('Back follows the sole visible pane after folding', (
     tester,
   ) async {

@@ -60,15 +60,35 @@ export 'package:ccrouter_contracts/ccrouter_contracts.dart'
         CCPredictiveBackEventListener,
         CCPredictiveBackPhase;
 export 'src/app.dart' show CCRouterAppBackend, CCPageLifecycleHostBridge;
-export 'src/facade.dart' show CCRouterHost, CCRouterHostBinding;
-export 'src/flutter_route_factory.dart';
 export 'src/generated_package_bundle.dart';
 export 'src/host_tool_integration.dart';
 export 'src/host_lifecycle_binding.dart' show CCHostLifecycleBinding;
 export 'src/multi_host.dart';
-export 'src/managed_router.dart';
+export 'src/facade.dart'
+    show
+        CCRouterHost,
+        CCRouterHostBinding,
+        CCFlutterBottomSheetPage,
+        CCFlutterDialogPage,
+        CCFlutterPage,
+        CCFlutterPredictiveBackHandler,
+        CCFlutterRouteFactory,
+        CCForeignRouteBridge,
+        CCForeignRouteHandle,
+        CCManagedNavigationAdapter,
+        CCManagedOutlet,
+        CCManagedPredictiveBackBridge,
+        CCManagedPredictiveBackFallbackEvent,
+        CCManagedPredictiveBackFallbackReason,
+        CCManagedRouteConfiguration,
+        CCManagedRouterBackend,
+        CCManagedShellBinding,
+        CCManagedShellBuilder,
+        CCManagedShellScope,
+        CCOpaqueUiHandle,
+        CCPredictiveBackCoordinator,
+        CCPredictiveBackFallbackReason,
+        CCPredictiveBackRouteIdentity;
 export 'src/managed_multi_host.dart';
-export 'src/managed_predictive_back.dart';
 export 'src/managed_router_app.dart';
-export 'src/predictive_back_coordinator.dart';
 export 'src/route_catalog.dart';

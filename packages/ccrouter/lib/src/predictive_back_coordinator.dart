@@ -1,10 +1,4 @@
-import 'dart:async';
-
-import 'package:ccrouter_contracts/ccrouter_contracts.dart';
-import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show PredictiveBackEvent;
-
-import 'flutter_route_factory.dart';
+part of 'facade.dart';
 
 /// Backend-neutral reason why automatic predictive back used Flutter fallback.
 enum CCPredictiveBackFallbackReason {
@@ -186,30 +180,34 @@ abstract base class CCPredictiveBackCoordinator
     var fallback = CCPredictiveBackFallbackReason.noEligibleRoute;
     for (final route in _routes) {
       if (route is! PageRoute<dynamic>) continue;
-      final context = route.subtreeContext;
-      if (context == null) {
-        fallback = CCPredictiveBackFallbackReason.routeUnavailable;
-        continue;
-      }
-      PageTransitionsBuilder? transition;
-      try {
-        final theme = Theme.of(context);
-        if (theme.platform == TargetPlatform.android) {
-          transition = theme.pageTransitionsTheme.builders[theme.platform];
-        }
-      } catch (_) {
-        fallback = CCPredictiveBackFallbackReason.routeUnavailable;
-        continue;
-      }
-      if (transition.runtimeType != PredictiveBackPageTransitionsBuilder &&
-          transition.runtimeType !=
-              PredictiveBackFullscreenPageTransitionsBuilder) {
-        fallback = CCPredictiveBackFallbackReason.unsupportedTransition;
+      final activeOutlet = activePredictiveBackOutlet;
+      if (!identical(
+        route.navigator,
+        navigatorForPredictiveBackOutlet(activeOutlet),
+      )) {
+        fallback = CCPredictiveBackFallbackReason.inactiveOutlet;
         continue;
       }
       if (!route.isCurrent) {
         fallback = CCPredictiveBackFallbackReason.routeNotCurrent;
         continue;
+      }
+      if (route.subtreeContext == null) {
+        fallback = CCPredictiveBackFallbackReason.routeUnavailable;
+        continue;
+      }
+      if (route is _CCPredictiveMaterialPageRoute) {
+        if (!route._supportsPreview) {
+          fallback = CCPredictiveBackFallbackReason.unsupportedTransition;
+          continue;
+        }
+      } else {
+        // Host implementations may register their own PageRoute classes.
+        final theme = Theme.of(_CCNavigationLookup(route.subtreeContext!));
+        if (!_supportsPredictiveTransition(theme)) {
+          fallback = CCPredictiveBackFallbackReason.unsupportedTransition;
+          continue;
+        }
       }
       bool enabled;
       try {
@@ -220,14 +218,6 @@ abstract base class CCPredictiveBackCoordinator
       }
       if (!enabled) {
         fallback = CCPredictiveBackFallbackReason.routeBlocked;
-        continue;
-      }
-      final activeOutlet = activePredictiveBackOutlet;
-      if (!identical(
-        route.navigator,
-        navigatorForPredictiveBackOutlet(activeOutlet),
-      )) {
-        fallback = CCPredictiveBackFallbackReason.inactiveOutlet;
         continue;
       }
       final identity = resolvePredictiveBackRoute(route);
@@ -445,16 +435,8 @@ abstract base class CCPredictiveBackCoordinator
   }
 
   /// Detects a Popup or Route covering a nested Navigator candidate.
-  bool _hasCoveredAncestor(Route<dynamic> route) {
-    var navigator = route.navigator;
-    while (navigator != null) {
-      final ancestor = ModalRoute.of(navigator.context);
-      if (ancestor == null) break;
-      if (!ancestor.isCurrent) return true;
-      navigator = ancestor.navigator;
-    }
-    return false;
-  }
+  bool _hasCoveredAncestor(Route<dynamic> route) =>
+      !_ancestorsAreCurrentFor(route);
 
   /// Evaluates the Runtime PopGuard without opening an async UI decision.
   CCPopGuardDecision evaluateStart() =>

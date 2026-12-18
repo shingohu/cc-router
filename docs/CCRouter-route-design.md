@@ -2,6 +2,56 @@
 
 本文统一维护原生 Managed 的所有权、栈操作、Host/Outlet 与混合导航边界。当前实现不依赖 GoRouter，不提供 GoRouter attach；旧总设计和混合导航阶段方案保留于[归档索引](archive/20261024-consolidation/README.md)。首次接入按[接入指南](../skills/ccrouter-integration-development/references/first-integration.md)完成最小闭环；具体生成语法见[Route Contract](CCRouter-route-contract-design.md)和[注解校验](CCRouter-annotation-validation.md)。
 
+## Flutter Navigator 行为兼容性约束
+
+> 在没有显式声明额外导航策略的情况下，接入 CCRouter 后，应保持 Flutter Navigator 原有的可观察行为，包括页面栈、返回值、生命周期、回调次数、转场和手势。
+
+这条约束适用于框架设计、实现、评审和 SDK 升级。应用或组件显式配置策略时，只有该策略声明的行为可以改变。例如，PopGuard 可以拒绝离页；允许离页时，框架内部的检查和重试不得让业务额外收到一次 `didPop=false`。
+
+导航授权、结果和生命周期绑定到实际操作和目标 Route。返回等待期间，切换分支或改变子栈顶会使原 Shell 退出请求失效。手势授权只覆盖 Flutter 本次同步资格检查，同帧其他返回操作仍须独立判断。
+
+> **导航状态的变化应限制在实际受影响的范围内。未发生变化的 Page、Route、Outlet 和 Shell 应保持原有身份与内容，避免无关导航操作触发业务 Widget 重建。**
+>
+> 框架应保留 Flutter 正常的依赖更新、生命周期通知、Host 主动刷新以及显式声明的刷新行为。
+
+> **框架查询导航状态、判断手势资格或读取 Theme、平台、Route 和 Host 等环境信息时，不应给调用方、被查询的 Navigator 或其他 Widget 注册与其渲染职责无关的依赖。**
+
+一次性导航决策、身份解析和配置初始化默认只读取当前值。生命周期绑定只订阅重新绑定所需的 Host 变化，读取当前 Route 身份时不订阅其显隐状态。渲染需要响应环境变化时，把依赖放在实际使用该值的组件上。检查范围包括 Flutter 构造函数和工具方法间接读取的 MediaQuery、主题及本地化信息。
+
+`CCRouter.navigatorOf(context)`、导航操作的 `context:` 和 `resolveOutlet` 按调用位置解析 Host。需要响应 Host 替换时，Host UI 显式使用 `CCRouterApp.of` 或 `maybeOf`。弹窗创建时读取当前遮罩文案，Cupertino 遮罩按当前亮度选取 Flutter 定义的色值。弹窗正文仍使用实际构建位置的 Context。
+
+区分 Route 类型与转场平台。显式指定的 Route 类型优先，默认类型按最近的 MaterialApp 或 CupertinoApp 选择。判断 Material 手势和转场平台时尊重局部 `ThemeData.platform`，直接使用 `Platform.isAndroid` 会忽略应用覆盖。只读 Context 限同步查询使用，禁止缓存或交给 builder。Flutter 3.44.9 在调试模式下解析 `CupertinoDynamicColor` 需要真实 Element，框架按亮度读取 `kCupertinoModalBarrierColor` 的具体 `Color`。升级时核对动态颜色的各个变体和实际色值。
+
+> **Route、Outlet 或 Shell 退场期间，实际渲染内容未变时应保留已有 Widget 和 Navigator 身份，避免逻辑状态清理触发退出子树重建。**
+
+> **以最终渲染输入决定是否更新。同一 Navigator 的 Page 对象、顺序、配置和渲染所有权都未变化时，应复用已有渲染结果，保留各次导航的事件、结果和生命周期语义。**
+
+预测返回先筛选活动 Navigator 的当前 Route。Managed 和自建 Navigator 都按当前祖先 Route 检查遮挡，开始和提交时分别读取最新状态。Managed 已因覆盖取消的手势不会在弹窗消失后恢复。创建 Route 时按调用位置读取平台，转场组件继续订阅 Theme 变化。页面生命周期只在存在订阅者时解析所属 Route。
+
+根级 `go` 或 `reset` 移除整个 Shell 时，在提交前保留现有分支的渲染内容。Flutter 处理移除前若同帧重新进入，可继续使用同一结构 Route 并更新各分支。Flutter 已开始移除时，旧 Shell 应让出 Navigator 键，不能与新 Shell 同时挂载同一分支。单独替换分支、保留目标 Shell 的重置、精确关闭和 shutdown 仍遵循各自的资源释放规则。
+
+同帧切换分支又切回时，如果选中分支和各分支占用情况都未变，可复用 Shell 布局。每次激活、显隐和地址通知仍按原有时序交付。Router 处理地址通知时可以重建，不能因此重建未变化的分支。Host 在 Shell builder 中主动订阅的依赖仍会生效。
+
+Managed Store 在一次导航提交时合并同一分支的变更，按变化的 Outlet 和 Shell 分发渲染通知。根页面覆盖和返回时，复用同一 Navigator 内保留的 Shell Page 和 Route。替换分支唯一页面时，如果根页面顺序和 Shell 布局保持不变，只更新该分支的 Navigator。
+
+分支 `replace` 一次提交旧 Entry 的移除和新 Entry 的加入。根页面或其他 Shell 覆盖目标 Shell 时，替换已有分支栈顶保留原有根栈顺序、前台 URL、焦点与返回目标。后台 Navigator 的自动聚焦不能改变返回归属。跨 Shell 的 `push` 仍会提升目标 Shell。外层 Shell 退出时，退场布局一并保留选中分支、各分支的 Pages 和 `hasEntries` 快照。逻辑结果按正常时机交付，退场正文的 Route Scope 保留到转场完成。
+
+单独改变焦点或可见区域时，继续更新返回判定与显隐事件，保留各 Navigator 的页面栈和正文。Router 根据当前位置对应的 Entry 变化报告地址，关闭后台分支内的页面不会重复上报前台地址。同一 URI 的新 Entry 仍要上报。
+
+Shell 根据选中分支、各分支是否为空和退场状态更新布局。每个 Navigator 独立更新自己的 Pages。外部弹窗关闭与同一 Navigator 的 Push 同帧发生时，只额外刷新刚露出的 Managed 页面。Host 主动替换 `CCManagedOutlet` 时刷新该 Outlet 的底页和目标页。Flutter 依赖变化、转场和生命周期照常生效。
+
+验收时，在相同 Flutter SDK、平台、路由类型和初始栈下，对纯 Flutter Navigator 和接入 CCRouter 的应用执行相同操作，比较受影响的行为。
+
+- 移除或替换页面后，核对页面栈、返回值及完成时机。继续进退栈，确认已移除的页面不会重新出现，退场中的正文仍能访问其 Route Scope。
+- 返回时，核对 `maybePop` 的处理与冒泡结果、`LocalHistoryEntry` 的消费，以及 `PopScope` 回调的次数、顺序和参数。
+- 转场和手势分别覆盖完成与取消，核对页面状态、生命周期和结果交付。
+- 核对保留的 Page 和 Route 对象身份，分别统计 Store 监听器调用次数，以及 Navigator、Shell 布局、目标 builder 和正文的重建次数。覆盖同帧导航、跨分支操作、Host 主动刷新和业务订阅变化。
+- 在多个分支各压入多层原生 `MaterialPageRoute`，分别验证默认路径和预测返回取消后的根弹窗开关、整个 Shell 退场。统计非活动分支和被覆盖页面的构建次数。同一 Navigator 变更 `pages` 时，以 Flutter 声明式 Navigator 为对照，保留 Flutter 自身的 Route 更新。
+- 验证根级 `go`、`reset`、同帧及退场动画中重入，自建 Navigator 的手势探测，RouteFactory 调用方局部 Theme 变化，以及同帧打开临时页面再激活原页面。
+- 对照 Material 和 Cupertino 的原生弹窗，核对遮罩色值、无障碍文案、关闭策略和结果。弹窗退出后分别改变键盘高度、尺寸、明暗、主题和语言环境，检查调用方重建次数。对 Managed 和外部 PageRoute 分别统计显隐回调与订阅者重建次数。
+
+以上是设计与验收要求。尚未满足的行为应记录为框架兼容性问题，优先在框架内修复，保留已有业务调用方式。当前支持范围以接入文档和实际验证结果为准。
+
 ## 1. 所有权与 API 分层
 
 这里的 **Managed** 指由 CCRouter Runtime 统一管理路由状态与生命周期，不是托管整个 Flutter App。
@@ -156,6 +206,12 @@ Host/Session/Runtime 或原调用 Owner 结束后，旧策略等待、Failure Po
 
 初始 Managed 页面与后续页面一样拥有 Entry 和 Route Scope。普通 Pop 先结束逻辑 Entry 与结果，退出渲染和 Scope 保留到 Flutter 转场完成，避免动画中重建访问 Service 时黑屏；业务不得在退出期启动新工作。精确 close 和仅剩 foreign anchor 的路径按其语义及时释放资源。
 
+当原生操作移除最后一个 Managed Entry，Outlet 中仍然存活的原生 Route 可以维持 Shell 和子 Navigator。原生替换先登记新 Route 再移除旧 Entry，观察事件仍按移除、压入的顺序交付。外层 Shell 实际退出时，子 Route 不会再次创建 Shell。
+
+只有选中分支在本地退到栈底后可以退出 Shell。对未选中分支发起的返回以该分支为边界，未处理的回执保留请求的 Outlet。页内历史在等待期间消失时，原先跳过的离页 Guard 必须在冒泡前补做。仅消耗页内历史时，无论所属 Route 是否由框架管理，均报告未移除。
+
+子 Navigator 冒泡和外层 Shell 提交返回前，框架核对选中 Outlet、Entry 和子 Route，确认子页面仍允许冒泡。目标改变时，原请求以已处理、未移除结束。等待中的 `maybePop` 不预存返回值，实际退出由 `Route.popped` 交付结果。
+
 Shell 外层退出时，已渲染分支与 Scope 保留到转场完成。途中重新进入同一 Shell，旧 renderer 交出 Outlet 渲染权，不能争用 Navigator Key 或清除新 generation。卸载与 shutdown 结束渲染等待，不依赖下一帧；可选退出 SPI 使用可解绑回调，不能永久用 Future 持有 Runtime。
 
 待关闭的 Route 以结果数据汇合，包括原始错误与堆栈，因此另一 error Zone 的 shutdown 也能等待其完成。退出监听解绑回调重入 shutdown 后抛错，不得阻断 Adapter、App Scope 和 Backend 的后续清理；各 shutdown 调用方在自己的 Zone 收到清理失败。
@@ -166,7 +222,7 @@ Host detach 仍完成 Backend ledger 清理。shutdown 返回首个原始清理�
 初始化回调启动销毁后不能重新启用 Runtime；TestHost overlay 在 managed 资源接管前被拒绝。
 生命周期 Binding 解绑的首错不会被后续 Runtime／Adapter／Backend 清理失败覆盖。
 
-Renderer 真正卸载会释放 Route 关联、PopEntry、foreign 记录与页面 top 观察，不关闭保留的 Managed Entries、Scopes 或业务结果。重挂使用新 renderer generation 投影当前 Stack，不重放完成的启动 Go；已 dispose 的 Widget State/foreign Popup 不会恢复。同帧移动与真正卸载区分，前者保留原 Navigator 与 native gate。
+Renderer 真正卸载会释放 Route 关联、Guard 绑定、foreign 记录与页面 top 观察，不关闭保留的 Managed Entries、Scopes 或业务结果。重挂使用新 renderer generation 投影当前 Stack，不重放完成的启动 Go；已 dispose 的 Widget State/foreign Popup 不会恢复。同帧移动与真正卸载区分，前者保留原 Navigator 与 native gate。
 
 Scope-owned Service、共享 readiness 和清理在 Host 上下文运行，不保留首次调用者任意 Zone 值。资源归属、释放顺序和初始化失败回收见[Service 生命周期](CCRouter-service-lifecycle-design.md)。所有结果只完成一次；旧 backend callback 不得修改新 Entry。
 
@@ -174,13 +230,21 @@ Scope-owned Service、共享 readiness 和清理在 Host 上下文运行，不�
 
 普通 Flutter Dialog、BottomSheet、Popup 和外部 Navigator Route 以 foreign identity 观察；返回优先处理真正顶层 Route，不让底页 Guard 拦截上方弹窗。它们不建立 Managed Scope，也不借用底页 Scope 拥有独立资源。
 
-同一 Managed Navigator 上直接执行 `Navigator.pop(result)` 时，Adapter 会在 Flutter 确认移除后关联实际 Route，完成对应 Managed Entry 的结果和生命周期同步。这是兼容性回收路径；Observer 只能在 Pop 发生后观察，不能把直接 Pop 变成可等待的 CCRouter PopGuard 或异步拦截。业务页面需要离开策略时必须使用 `CCRouter.navigator.maybePop()` 或 CCRouter 的其它导航 API。
+同一 Managed Navigator 的 `didPop`、`didRemove` 和 `didReplace` 在解绑前按实际 Route 确认退出。Adapter 同步移除对应 Entry，采用 `Route.popped` 交付原生结果，等待 `TransitionRoute.completed` 后释放退场 Scope。重复通知不重复完成结果。直接 Pop、移除和替换属于已执行的操作，Observer 无法追溯拦截。
+
+Flutter 3.44.9 的 `onDidRemovePage` 可能先于 `NavigatorObserver.didPop` 到达。前者只安排微任务兜底，给同步 Observer 留出登记原生结果和退场资源的机会。反过来，移除事件也可能早于异步 `maybePopOutcome` 回执。Runtime 按请求时的目标身份核对迟到的回执，即使诊断历史容量为零也能识别已处理的退出。身份缺失或冲突仍须记录诊断。
+
+原生替换或清栈后仅剩命令式 Route 时，Renderer 保留当前 Navigator 的 pages 列表身份，释放已移除的页面内容。这样可以满足 Flutter 对非空 pages 的要求，也避免空白占位页覆盖原生 Route。新 Managed Page 入栈时恢复正常投影。
+
+有 PopGuard 的 Route 先沿用 Flutter 的 `popDisposition`，保留首屏冒泡、LocalHistory 和本地拒绝。原生 `maybePop` 请求实际离页时，框架在 Flutter 通知 `PopScope` / `Form` 前同步判断策略，放行后只交付成功通知。Runtime 已批准的返回只对本次操作和目标 Route 生效。
 
 调试面板可以读取 `CCRouter.runtimeHealth`，观察当前 Managed Entry、退出中 Entry、挂起请求、
 Backend ledger、已跟踪 Host 生命周期、观察队列和生命周期计数。健康摘要是只读的瞬时快照，不改变栈，
 也不把无 Runtime identity 的 Foreign/opaque backend 事件解释成直接 `Navigator.pop`。
 
 LocalHistory 由实际 Flutter Route 的返回流程协调；系统/业务 maybePop 只能移除一次。精确 close 则按目标身份执行，不消费覆盖 Popup 或 LocalHistory。关闭最后一个 Managed Entry 仍保留覆盖的 foreign Popup；空 anchor 在最后一个 Popup 真正离开后回收。
+
+精确关闭的目标只有在栈底且仍需承载原生覆盖层时才保留空锚点。下方已有原生 Route 时，由它承接返回。原生移除或替换空锚点后，Adapter 按框架 Page 身份撤销对应记录，后续渲染不再插回空白页面。
 
 Host 的 `foreignRouteBridge` 用于报告无法由内置观察覆盖的第三方 Route。返回的不透明 handle 只用于诊断关联，push/replace/pop/remove 报告不执行导航、不创建 Scope、不完成业务结果。已被内置 Observer 覆盖的 Route 不双报；opaque 非 Route UI 显式报告，不按 Widget 文本猜测身份。
 

@@ -1,8 +1,12 @@
 import 'dart:async';
+import 'dart:collection';
 
 import 'package:ccrouter_contracts/ccrouter_contracts.dart';
 import 'package:ccrouter_core/ccrouter_core.dart';
-import 'package:flutter/widgets.dart';
+import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show PredictiveBackEvent;
 
 import 'generated_package_bundle.dart';
 import 'host_tool_integration.dart';
@@ -10,6 +14,13 @@ import 'host_lifecycle_binding.dart';
 import 'route_catalog.dart';
 
 part 'app_host.dart';
+part 'managed_router.dart';
+part 'navigation_lookup.dart';
+part 'flutter_predictive_back.dart';
+part 'managed_predictive_back.dart';
+part 'predictive_back_coordinator.dart';
+part 'flutter_route_factory.dart';
+part 'foreign_route_bridge.dart';
 part 'backend_binding.dart';
 part 'page_lifecycle.dart';
 part 'navigation.dart';
@@ -21,10 +32,10 @@ part 'runtime_resolver.dart';
 part 'host_lifecycle.dart';
 part 'test_binding.dart';
 
-/// Resolves a strict call-site placement for the Flutter navigation facade.
+/// Samples the current Host and Outlet without subscribing the calling Widget.
 CCRoutePlacement? _resolveContextPlacement(BuildContext? context) {
   if (context == null) return null;
-  final host = CCRouterApp.of(context);
+  final host = CCRouterApp.of(_CCNavigationLookup(context));
   return CCRoutePlacement(
     hostId: host.id,
     navigatorOutlet: host.resolveOutlet(context),
@@ -305,7 +316,8 @@ abstract final class CCRouter {
   /// fail with [CCRouterNotInitializedError].
   static CCNavigator get navigator => _navigator;
 
-  /// Binds navigation to the nearest registered Host/Outlet once.
+  /// Binds navigation to the nearest registered Host/Outlet once, without
+  /// subscribing the caller to later Host changes.
   ///
   /// Use this in multi-pane or multi-Host UI to avoid passing [context] to each
   /// operation. Resolve from a descendant of the intended Navigator, in build,
@@ -698,7 +710,7 @@ abstract final class CCRouterHostBinding {
     return _CCRouteServiceBinding(
       navigationId: payload.navigationId,
       runtimeIdentity: payload.runtimeIdentity,
-      child: _CCPageLifecycleRouteBinding(child: child),
+      child: child,
     );
   }
 

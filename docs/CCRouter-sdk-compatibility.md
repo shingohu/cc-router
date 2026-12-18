@@ -12,7 +12,7 @@
 
 ## 当前约束
 
-Runtime/Contracts 保持 Dart 3.10.0 约束；Generator 工具链有独立的 SDK 与 Flutter pin 要求：
+Flutter 包声明 `environment.flutter: ">=3.44.9"`。Runtime/Contracts 保持 Dart 3.10.0 约束；Generator 工具链有独立的 SDK 与 Flutter pin 要求：
 
 | Package | SDK 下限 |
 | --- | --- |
@@ -75,9 +75,8 @@ fvm flutter --version
 fvm dart analyze packages
 fvm dart analyze tool
 fvm dart test --concurrency=1 packages/ccrouter_test/generator_test
-fvm flutter test packages/ccrouter_test/test
-fvm flutter test demo/test
-fvm dart run ccrouter_generator:ccrouter generate demo --check
+fvm dart run ccrouter_generator:ccrouter generate demo --no-cache --check
+fvm dart run ccrouter_generator:ccrouter generate demo/modules/order/example --no-cache --check
 ```
 
 仓库根是 Workspace 聚合根。根目录的 `fvm dart analyze` 会进入 Demo legacy Plugin
@@ -129,6 +128,51 @@ Workspace 根是聚合 Package；根目录解析时禁用 Pub Hook，并单独�
 - 2026-10-23 已移除 GoRouter 依赖；历史 SDK 结果只代表当时版本，当前回归见
   [退役记录](validation/go_router_retirement_20261023.md)。
 
+### 2026-12-18 Navigator 行为与重建范围
+
+本分支合入 main 的 `bd468bfa` 后，使用标准 Flutter 3.47.9 在独立工作副本通过
+框架 1,890 项、Demo 188 项、CI 配置 2 项测试，以及 packages 和 Demo lib/test 静态分析。
+以下两次 3.44.9 验证均对应 main 分支。
+
+在 `392c9a97eedd` 加本地待提交改动的两个独立工作副本中，分别使用标准 Flutter
+`3.44.9` 和 OHOS Flutter `3.44.9+ohos-1.0.0`。两套 SDK 的框架测试各通过 1,889 项，
+Demo 各通过 188 项，Workspace 静态分析均无问题。两份副本的框架、Core、Demo 源码和
+相应 Flutter 测试与本轮工作区一致。
+
+```sh
+CCROUTER_PUB_HOOK_DISABLE=1 fvm flutter pub get --offline
+fvm flutter test packages/ccrouter_test/test --no-pub --timeout 2m --concurrency=2 -r expanded
+fvm flutter test demo --no-pub --timeout 2m --concurrency=2 -r expanded
+fvm dart analyze
+```
+
+标准 Flutter 首轮 `component_test.dart` 中的 Service 超时测试未进入调用回调。
+保持 10 毫秒阈值，单独复跑该文件 41 项通过，随后框架全套复跑通过。未确认首次失败原因。
+
+在[生命周期测试](../packages/ccrouter_test/test/page_lifecycle_test.dart)中，
+原生 Page 被弹窗覆盖再露出时，Mixin 和 Listener 各自的额外重建从 2 次降到 0 次，
+hide、show 各交付一次。[导航环境测试](../packages/ccrouter_test/test/navigation_environment_test.dart)
+分别改变键盘、尺寸、亮度、CupertinoTheme 和语言，Material 与 Cupertino 弹窗调用方的
+额外重建分别从 1 次、3 次降到 0 次。替换 Host 时，一次性查询的调用方从 1 次降到 0 次，
+显式订阅仍能更新。计数只覆盖这些 Widget 测试场景。本轮未验证真机帧耗时、原生打包或
+Generator 全套回归。
+
+### 2026-12-17 Flutter 下限调整
+
+将 Flutter 下限调至 `3.44.9`，在独立工作区验证本次 SDK 变更：
+
+| SDK | 验证结果 |
+| --- | --- |
+| 标准 `3.44.9` | 框架 1,783 项、Demo 188 项通过。两个 Demo Host 的生成物检查通过 |
+| OHOS `3.44.9+ohos-1.0.0` | 框架 1,783 项、Demo 188 项通过，未验证设备构建 |
+| 标准 `3.41.9` | Workspace 和独立 Flutter 应用均在 Pub 解析时按预期拒绝低于下限的 SDK |
+
+独立应用通过本地路径接入 `ccrouter`，使用标准 Flutter `3.44.9` 解析成功。
+本次适配修复了 `onDidRemovePage` 先于 `didPop` 触发时页面返回值丢失的问题，
+并让 Demo 在单双栏切换时保留列表 Navigator 的父级结构，避免语义树断言失败。
+
+### 早期验证记录
+
 2026-09-22 本机多 SDK 验证历史快照如下。表中的测试数量保留当次执行口径，用于证明这些
 SDK 组合在当时通过，不代表当前测试套件总数：
 
@@ -149,11 +193,11 @@ SDK 组合在当时通过，不代表当前测试套件总数：
 shader 资源加载，不是 CCRouter 断言失败；隔离每个 SDK 的 `.dart_tool` 和 `build` 后，
 当前分支 3.47.9 的框架与 Demo 回归已通过；历史 3.44.9/3.47.2 数字仅作对照。兼容性回归必须遵守独立构建缓存和串行执行规则。
 
-2026-10-03 当前默认 OHOS SDK 已追加通过 Generator `272/272`、增量生成及
+2026-10-03 当时默认 OHOS SDK 已追加通过 Generator `272/272`、增量生成及
 `--no-cache --check` 回归；该结果没有重新执行上述全部标准 Flutter SDK 组合，因此不覆盖或
 伪装成新的多 SDK 矩阵。正式 RC 需要按本节命令重新建立同一提交上的完整兼容性快照。
 
-2026-09-29 在当前 FVM OHOS SDK 的 macOS 主机上追加平台构建 smoke：
+2026-09-29 在当时的 FVM OHOS SDK 的 macOS 主机上追加平台构建 smoke：
 
 | Target | 命令 | 结果 |
 | --- | --- | --- |
@@ -163,7 +207,7 @@ shader 资源加载，不是 CCRouter 断言失败；隔离每个 SDK 的 `.dart
 | Web | `fvm flutter build web` | 通过，Wasm dry-run 和 Web 构建通过 |
 | OHOS | `fvm flutter build hap --debug` | 通过，生成 signed `.hap` |
 
-这些是当前 SDK/主机的编译 smoke，不等同于真机手势、Deep Link、原生窗口或长期 RSS 结论；
+这些是当时 SDK/主机的编译 smoke，不等同于真机手势、Deep Link、原生窗口或长期 RSS 结论；
 真机和多窗口仍需按目标设备单独运行 Demo 手工/自动用例。
 
 ## 不应过度宣称的范围
@@ -178,9 +222,9 @@ shader 资源加载，不是 CCRouter 断言失败；隔离每个 SDK 的 `.dart
 
 ## 维护规则
 
-1. 修改 Core、Contracts、Generator、Managed Adapter 或生成器输出协议后，至少重跑默认 OHOS
+1. 修改 Core、Contracts、Generator、Managed Adapter 或生成器输出协议后，至少重跑本分支默认 Flutter 3.47.9
    SDK 的完整命令集。
-2. 修改 Flutter Page、Adapter、生命周期或 Demo Host 后，补跑标准 Flutter 3.41.9 的
+2. 修改 Flutter Page、Adapter、生命周期或 Demo Host 后，补跑标准 Flutter 3.47.9 的
    `ccrouter_test` Flutter 测试；若涉及平台插件或平台目录，再执行对应平台构建。
 3. 升级 Dart、Flutter 或 Backend 后，记录版本、命令和失败阶段；不能只记录“能编译”。
 4. 新增 API 的性能变化先运行两个现有 scaling benchmark 和并发回收 benchmark，再决定是否

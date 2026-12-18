@@ -50,6 +50,8 @@ Shell structural Page、single Navigator Shell、stateful branch 和 adaptive na
 原生 Managed 支持声明式 Entry、被覆盖页面和 retained Shell branch 的 exact close，
 不再继承 GoRouter 的 imperative-only 限制。最后一个 Managed Entry 在 foreign Popup 下
 被关闭时，保留必要的空渲染锚点保护 Popup，但及时释放目标结果与业务 Scope。
+在空锚点存续期间，Shell 的 `hasEntries(outlet)` 保持 `true`，避免按需挂载的子
+Navigator 连带卸载局部 Popup。锚点回收后，若无新 Entry，该分支恢复为空。
 MultiHost 按目标原始 concrete Host 转发，不切换 active Host，不影响其它 Outlet。
 
 ## 历史：GoRouter 兼容 Adapter 事务（已移除）

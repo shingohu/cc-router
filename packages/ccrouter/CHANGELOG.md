@@ -2,6 +2,13 @@
 
 ## 0.1.0 - Unreleased
 
+- Require Flutter 3.44.9 or later. Preserve native removal results across
+  Observer callback ordering changes and avoid duplicate PopScope/Form
+  callbacks on guarded exits. Keep swipe approval local to the gesture check.
+- Reuse unchanged Pages, Shells and Outlet Navigators during navigation and
+  exit transitions. Avoid implicit subscriptions from navigation queries,
+  dialog creation and lifecycle binding. Explicit subscriptions still update.
+
 - Preserve native Pop results when Flutter 3.47 calls onDidRemovePage before
   NavigatorObserver.didPop, with one completion in either callback order.
   Give each Managed Navigator a Semantics container for adaptive reparenting

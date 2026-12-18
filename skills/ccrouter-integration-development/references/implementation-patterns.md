@@ -112,6 +112,15 @@ When an outer Shell is already exiting, its rendered branch Pages and Scopes
 survive through the outer transition. Re-entry retires that outgoing projection
 before the new container claims its Outlet keys. The old exit cannot revive the
 live Store or clear the replacement renderer. Detach/shutdown also ends waits.
+Keep native pages on their owning branch Navigator. A root dialog after
+predictive cancellation or a Shell exit via Pop, root Go or Reset preserves
+unchanged branches. Re-entry during exit transfers ownership of Outlet keys.
+Host RouteFactory calls read the current platform without subscribing callers
+to Theme changes. Gesture checks read coverage without subscribing a custom
+Navigator to its parent Route.
+Use activation and lifecycle callbacks for events. A branch switch and return
+in one frame can reuse the Shell layout. Explicit Flutter dependencies in the
+Shell builder and page content still update normally.
 Within one Managed Host, a named Outlet belongs to only one Shell and `root`
 cannot be a Shell child; initialization rejects either topology conflict.
 
@@ -171,6 +180,20 @@ route when those lifetimes are needed. A generated Intent pushed with this
 surface's Context renders in the same Outlet and returns to it on pop. Mount
 each registered Outlet key exactly once; do not layer a second handwritten
 Navigator over the Managed renderer.
+
+For compact and split layouts, keep the list Outlet in the first child of the
+same Row. Change its local base content for compact detail and conditionally
+insert the divider and detail Outlet as siblings. This keeps the retained
+Navigator's semantics subtree attached during resize. Update visible Outlets
+when the layout changes. Replacing a `CCManagedOutlet` instance refreshes its
+builders, so reuse the existing instance when its inputs are unchanged.
+
+Use `CCRouter.navigatorOf(context)` for commands in the current pane.
+It captures the current Host and Outlet without subscribing the caller.
+Host UI that follows Host replacement can read `CCRouterApp.of(context)` or
+`maybeOf(context)` in build. Reacquire the scoped navigator when its owner
+changes. Subscribe to Theme, MediaQuery or Route state in the widget that
+renders the value. A destination builder may be reused across stack changes.
 
 The GoRouter compatibility package and its Host APIs have been removed. Existing
 business Intents, navigator calls, Route Service lifetimes and typed results
@@ -353,7 +376,8 @@ for example in an `IndexedStack`, when their Widget State must survive. Unmount
 preserves logical Entries, results and Route Scopes, but disposed Widget State
 does not restore. Before selecting a branch, inspect hasEntries(outlet):
 initialize an empty branch, activate a retained branch without navigation, and
-reserve Go reset for explicit reselection.
+reserve Go reset for explicit reselection. A retained empty anchor also keeps
+`hasEntries` true while a popup still needs its Navigator after an exact close.
 This is Host policy and never a feature stack-query API.
 
 Changing only the Back focus or reselecting the current branch with unchanged
@@ -773,8 +797,9 @@ allows exit. Use the local refusal callback for confirmation UI and explicitly
 call `CCRouter.navigator.pop` after confirmation; do not trigger navigation from
 the Guard. Native Managed default opaque iOS pages synchronously evaluate the
 Guard before starting an edge swipe: deny does not animate, while allow retains
-Flutter's interactive transition. Cancellation, a declined start, Route removal
-and Backend disposal close the temporary gate. Custom transitions keep the
+Flutter's interactive transition. The approval ends when Flutter finishes the
+synchronous swipe eligibility query. A same-frame `maybePop` evaluates the
+current Guard independently. Custom transitions keep the
 conservative non-interactive fallback;
 pages without a Guard retain their default platform gesture.
 

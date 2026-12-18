@@ -1,4 +1,4 @@
-part of 'managed_router.dart';
+part of 'facade.dart';
 
 /// Immutable identity returned for one explicitly bridged foreign route.
 ///

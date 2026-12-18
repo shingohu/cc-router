@@ -1,19 +1,4 @@
-import 'dart:async';
-
-import 'package:ccrouter_contracts/ccrouter_contracts.dart';
-import 'package:flutter/cupertino.dart'
-    show CupertinoApp, CupertinoPageRoute, InheritedCupertinoTheme;
-import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart'
-    show MaterialApp, MaterialPageRoute, TargetPlatform, Theme;
-import 'package:flutter/widgets.dart';
-
-import 'facade.dart';
-import 'flutter_route_factory.dart';
-import 'managed_predictive_back.dart';
-import 'route_catalog.dart';
-
-part 'foreign_route_bridge.dart';
+part of 'facade.dart';
 
 /// Builds an application-owned layout around managed Shell Outlet Navigators.
 ///
@@ -59,7 +44,7 @@ final class CCManagedShellBinding {
 
 /// Immutable build-time view of one managed Shell.
 ///
-/// This object is recreated after Store changes and retains no BuildContext.
+/// Reused while layout inputs stay unchanged. It retains no BuildContext.
 /// Host UI can activate a stateful branch explicitly; ordinary navigation from
 /// a mounted page should pass its `BuildContext` to `CCRouter.navigator` so the
 /// exact Host and Outlet are resolved without consulting focus.
@@ -113,7 +98,14 @@ final class CCManagedShellScope {
     return navigator;
   }
 
-  /// Whether [outlet] already owns at least one managed page Entry.
+  /// Whether [outlet] has managed content or a retained foreign Route anchor.
+  ///
+  /// Closing the last Entry beneath a popup releases its business resources
+  /// immediately. While its empty anchor protects the popup, this stays true
+  /// so a conditional Host keeps the same Navigator mounted.
+  ///
+  /// During the outer Shell's reverse transition its outgoing layout keeps
+  /// the pre-exit occupancy so conditional Outlets stay mounted until disposal.
   ///
   /// Host Shell UI can use this to distinguish first branch selection from a
   /// return to an existing branch. On first selection, activate the branch and
@@ -161,11 +153,12 @@ final class CCManagedOutlet extends StatefulWidget {
   /// It creates no managed Entry, result channel or Route Scope. Use it for an
   /// adaptive pane's local list/detail UI; navigation from its Context still
   /// resolves this exact Host/Outlet. Managed pages pop back to this surface.
-  /// Keep the builder stable to preserve its Widget State across stack changes.
+  /// Stack changes reuse this surface. A new Outlet instance refreshes the
+  /// builder, and Flutter still rebuilds it when its own dependencies change.
   final WidgetBuilder? baseBuilder;
 
   @override
-  /// Creates the listener that projects Store revisions into a Navigator.
+  /// Validates the Outlet before mounting its Navigator renderer.
   State<CCManagedOutlet> createState() => _CCManagedOutletState();
 }
 
@@ -287,7 +280,7 @@ final class CCManagedRouterBackend implements CCRouterAppBackend {
 /// This is Host SPI exposed for diagnostics and composition tests. Feature code
 /// must navigate through `CCRouter.navigator`. The Adapter owns result channels,
 /// stack listeners, and temporary Navigator observations. Guarded Routes remain
-/// referenced only by live renderer topology and Route-scoped PopEntry gates;
+/// referenced only by live renderer topology and pending Pop operations;
 /// renderer retirement releases both without closing the logical Stack. The
 /// Adapter never retains a `BuildContext` or Widget.
 final class CCManagedNavigationAdapter
@@ -456,30 +449,35 @@ final class CCManagedNavigationAdapter
   /// Weak rendered Route references keyed by backend Entry identity.
   final Map<String, WeakReference<Route<dynamic>>> _renderedRoutes = {};
 
-  /// External Pops awaiting Flutter's actual result in the next microtask.
-  final Set<String> _externalPops = {};
-
   /// Runtime-owned synchronous guard evaluator while the Adapter is attached.
   CCPopGuardEvaluator? _popGuardEvaluator;
 
   /// Exact native policy, preferred over the legacy focus-based binding.
   CCScopedPopGuardEvaluator? _scopedPopGuardEvaluator;
 
-  /// Conservative Flutter gates installed on guarded managed Routes.
-  final Map<ModalRoute<Object?>, _CCManagedPopEntry> _managedPopGuardEntries =
-      {};
-
-  /// Routes awaiting a mounted ModalScope before PopEntry registration.
-  final Set<Route<dynamic>> _pendingManagedPopGuardRoutes = {};
-
-  /// Routes whose exact Runtime-approved Pop temporarily opened their gate.
-  final Set<Route<dynamic>> _runtimeGuardedPopRoutes = {};
-
   /// Short-lived ownership prevents overlapping requests from claiming one Pop.
   final Map<Route<dynamic>, _CCManagedPopOperation> _pendingPops = {};
 
-  /// Store listeners owned by Router delegates and Outlet renderers.
-  final Set<VoidCallback> _stateListeners = {};
+  /// Only the backend's own delegate reports the active location.
+  VoidCallback? _onLocationChanged;
+
+  /// Identity last reported to Router, independent of the rendered stack.
+  int? _locationOrder;
+
+  /// Mounted Navigator generations indexed by their exact Outlet.
+  final _CCManagedSubscriptions _outletListeners = _CCManagedSubscriptions();
+
+  /// Live and outgoing surfaces can briefly share one Shell identity.
+  final _CCManagedSubscriptions _shellListeners = _CCManagedSubscriptions();
+
+  /// Occupancy before the first change to each partition in a transaction.
+  final Map<String, bool> _changedOutlets = {};
+
+  /// Selection or exit ownership changes awaiting the same transaction.
+  final Set<String> _changedShells = {};
+
+  /// Only structural order is needed to detect changes to root Shell layers.
+  Map<String, int> _publishedAnchors = const {};
 
   /// Runtime backend-event subscribers.
   final Set<CCNavigationBackendEventListener> _backendListeners = {};
@@ -551,26 +549,13 @@ final class CCManagedNavigationAdapter
     _refreshPopGuardBinding();
   }
 
-  /// Reconciles native gates after either optional policy binding changes.
+  /// Updates predictive policy while Route gates read the current binding directly.
   void _refreshPopGuardBinding() {
     _predictiveBackBridge?.bindPopGuardEvaluator(
       _hasPopGuardEvaluator
           ? (trigger) => _evaluateNativePopGuard(trigger, activePopTarget)
           : null,
     );
-    if (!_hasPopGuardEvaluator) {
-      _removeAllManagedPopGuards();
-      return;
-    }
-    for (final routeReference in _renderedRoutes.values) {
-      final route = routeReference.target;
-      final entry = _entryForRoute(route);
-      if (route != null &&
-          entry != null &&
-          _routeRequiresPopGuard(entry.request.routeId)) {
-        _installManagedPopGuard(route);
-      }
-    }
   }
 
   /// Whether either supported Runtime policy binding remains attached.
@@ -618,31 +603,35 @@ final class CCManagedNavigationAdapter
   ];
 
   /// Current URI projected to Flutter Router, or null before first navigation.
-  Uri? get _currentUri {
+  Uri? get _currentUri => _locationEntry?.request.uri;
+
+  /// Exact Entry reported to Router, including repeated openings of one URI.
+  _CCManagedEntry? get _locationEntry {
     if (_state.entries.isEmpty) return null;
     final shellId = _state.activeShellId;
     final roots = _entriesForOutlet('root');
-    if (shellId == null) return _state.entries.last.request.uri;
+    if (shellId == null) return _state.entries.last;
     if (roots.isNotEmpty && roots.last.order > _state.shellAnchorOrder!) {
-      return roots.last.request.uri;
+      return roots.last;
     }
     final outlet =
         _state.activeOutletsByShell[shellId] ?? _shells[shellId]!.initialOutlet;
     final branch = _entriesForOutlet(outlet);
-    return branch.isEmpty ? null : branch.last.request.uri;
+    return branch.lastOrNull;
+  }
+
+  /// Whether a root surface masks the selected Shell and its child Outlets.
+  bool get _rootCoversLayout {
+    final roots = _entriesForOutlet('root');
+    return _foreignRootTop != null ||
+        (_state.activeShellId != null &&
+            roots.isNotEmpty &&
+            roots.last.order > _state.shellAnchorOrder!);
   }
 
   /// Visible stack partitions after root overlays mask the retained layout.
-  Set<String> get _effectiveVisibleOutlets {
-    final roots = _entriesForOutlet('root');
-    if (_foreignRootTop != null ||
-        (_state.activeShellId != null &&
-            roots.isNotEmpty &&
-            roots.last.order > _state.shellAnchorOrder!)) {
-      return const {'root'};
-    }
-    return _state.visibleOutlets;
-  }
+  Set<String> get _effectiveVisibleOutlets =>
+      _rootCoversLayout ? const {'root'} : _state.visibleOutlets;
 
   /// Outlet currently used for context-free Back and Pop operations.
   String get focusedOutlet => _state.focusedOutlet;
@@ -674,7 +663,7 @@ final class CCManagedNavigationAdapter
     if (setEquals(next, _state.visibleOutlets)) return;
     _state = _copyState(entries: _state.entries, visibleOutlets: next);
     _predictiveBackBridge?.invalidateInactiveOutlets();
-    _notifyStateListeners();
+    _emitVisibleOutlets();
   }
 
   @override
@@ -784,7 +773,7 @@ final class CCManagedNavigationAdapter
       case CCNavigationOperation.push:
         return _push(request);
       case CCNavigationOperation.replace:
-        return _replace(request);
+        return _push(request, replace: true);
       case CCNavigationOperation.go:
         _replaceAll(request, resetHost: false);
         return Future<Object?>.value();
@@ -827,8 +816,11 @@ final class CCManagedNavigationAdapter
     }
     final route = _renderedRoutes[entry.backendEntryId]?.target;
     final navigator = route?.navigator;
+    // Only a bottom Page can be the required base of a foreign overlay.
+    // A native Route below the target already provides that base.
     final keepForeignRoot =
         route != null &&
+        route.isFirst &&
         _entriesForOutlet(navigatorOutlet).length == 1 &&
         (_observerFor(navigatorOutlet).foreignEntries.isNotEmpty ||
             _coveringForeignRootRoute(navigatorOutlet) != null);
@@ -853,7 +845,7 @@ final class CCManagedNavigationAdapter
       if (anchor != null) {
         _foreignAnchors[navigatorOutlet] = (order: entry.order, page: anchor);
       }
-      _removeManagedPopGuard(route);
+      if (route is _CCManagedPopGate<Object?>) route._owner = null;
     }
     if (!keepForeignRoot &&
         route != null &&
@@ -920,6 +912,7 @@ final class CCManagedNavigationAdapter
     for (final entry in removed.reversed) {
       _retainRouteExit(entry);
     }
+    _markOutletChanged(navigatorOutlet);
     _state = _copyState(
       entries: _state.entries
           .where((entry) => !removalIds.contains(entry.request.navigationId))
@@ -966,9 +959,9 @@ final class CCManagedNavigationAdapter
         ? navigatorOutlet
         : 'root';
     final navigator = _host.navigatorKeyFor(outlet).currentState;
-    if (navigator == null) return _unhandledPop;
+    if (navigator == null) return _unhandledPop(outlet);
     final top = _observerFor(outlet).topRoute;
-    if (top == null) return _unhandledPop;
+    if (top == null) return _unhandledPop(outlet);
     if (_pendingPops.containsKey(top)) {
       return CCPopOutcome(
         handled: true,
@@ -976,18 +969,18 @@ final class CCManagedNavigationAdapter
         navigatorOutlet: outlet,
       );
     }
-    final operation = _CCManagedPopOperation();
+    final shellRoute = top.settings is _CCManagedShellPage
+        ? top
+        : _canPopShell(outlet)
+        ? _observers['root']?.topRoute
+        : null;
+    final operation = _CCManagedPopOperation(
+      shellTarget: shellRoute == null ? null : _shellTarget(shellRoute),
+      // Internal history may disappear during willPop. In that case the
+      // actual exit must still pass its exact Managed Guard.
+      approvedExit: !top.willHandlePopInternally,
+    );
     _pendingPops[top] = operation;
-    final managed = _entryForRoute(top) ?? _topEntryForShellRoute(top);
-    // Normal Page results come from Route.popped. Only a structural Shell
-    // needs to associate the container result with its selected child.
-    if (managed != null && top.settings is _CCManagedShellPage) {
-      _pendingRemovalResults[managed.backendEntryId] = result;
-    }
-    // Internal history may disappear while willPop awaits. Keep the native
-    // gate closed so the actual exit still checks its exact Managed Guard.
-    final approveExit = !top.willHandlePopInternally;
-    if (approveExit) _setManagedPopEntryCanPop(top, true);
     late final bool handled;
     try {
       handled = await Future.any([
@@ -999,19 +992,42 @@ final class CCManagedNavigationAdapter
       ]);
     } finally {
       _pendingPops.remove(top);
-      if (approveExit) _setManagedPopEntryCanPop(top, false);
-      if (managed != null) {
-        _pendingRemovalResults.remove(managed.backendEntryId);
-      }
     }
-    if (!handled && _canPopShell(outlet)) {
+    if (!handled && shellRoute != null && !identical(shellRoute, top)) {
+      // A child may have bubbled after a different branch gained focus.
+      if (operation.shellTarget?.outlet != outlet ||
+          !identical(_observers['root']?.topRoute, shellRoute) ||
+          !_stillTargetsShell(shellRoute, operation)) {
+        return CCPopOutcome(
+          handled: true,
+          hostId: _host.id,
+          navigatorOutlet: outlet,
+        );
+      }
+      // The original Guard was skipped for internal history. If that history
+      // disappeared, the first child now bubbles instead of consuming Back.
+      if (!operation.approvedExit && _entryForRoute(top) != null) {
+        final decision = _evaluateNativePopGuard(
+          CCPopTrigger.system,
+          _nativePopTarget(top),
+        );
+        if (decision is CCPopDeny ||
+            !_stillTargetsShell(shellRoute, operation)) {
+          return CCPopOutcome(
+            handled: true,
+            guardDeniedCode: decision is CCPopDeny ? decision.code : null,
+            hostId: _host.id,
+            navigatorOutlet: outlet,
+          );
+        }
+      }
       return maybePopOutcomeAt(
         hostId: hostId,
         navigatorOutlet: 'root',
         result: result,
       );
     }
-    if (!handled) return _unhandledPop;
+    if (!handled) return _unhandledPop(outlet);
     if (operation.didPop && operation.removedBackendEntryId != null) {
       return CCPopOutcome(
         handled: true,
@@ -1068,7 +1084,7 @@ final class CCManagedNavigationAdapter
         ? navigatorOutlet
         : 'root';
     final navigator = _host.navigatorKeyFor(outlet).currentState;
-    if (navigator == null) return _unhandledPop;
+    if (navigator == null) return _unhandledPop(outlet);
     if (!navigator.canPop()) {
       return _canPopShell(outlet)
           ? popOutcomeAt(
@@ -1076,20 +1092,16 @@ final class CCManagedNavigationAdapter
               navigatorOutlet: 'root',
               result: result,
             )
-          : _unhandledPop;
+          : _unhandledPop(outlet);
     }
     final top = _observerFor(outlet).topRoute;
     final managed = _entryForRoute(top) ?? _topEntryForShellRoute(top);
     if (managed != null) {
       _pendingRemovalResults[managed.backendEntryId] = result;
     }
-    if (top != null) _setManagedPopEntryCanPop(top, true);
-    try {
-      navigator.pop<Object?>(result);
-    } finally {
-      if (top != null) _setManagedPopEntryCanPop(top, false);
-    }
-    final removedManagedRoute = managed != null && !(top?.isCurrent ?? true);
+    navigator.pop<Object?>(result);
+    final removed = top != null && !top.isCurrent;
+    final removedManagedRoute = managed != null && removed;
     if (managed != null && !removedManagedRoute) {
       _pendingRemovalResults.remove(managed.backendEntryId);
     }
@@ -1098,22 +1110,19 @@ final class CCManagedNavigationAdapter
       removedBackendEntryId: removedManagedRoute
           ? managed.backendEntryId
           : null,
-      removedEntryOwner: managed == null
+      removedEntryOwner: !removed
+          ? CCPopRemovedEntryOwner.none
+          : managed == null
           ? CCPopRemovedEntryOwner.foreign
-          : removedManagedRoute
-          ? CCPopRemovedEntryOwner.managed
-          : CCPopRemovedEntryOwner.none,
+          : CCPopRemovedEntryOwner.managed,
       hostId: _host.id,
       navigatorOutlet: outlet,
     );
   }
 
-  /// Standard unhandled Pop result for this Host root partition.
-  CCPopOutcome get _unhandledPop => CCPopOutcome(
-    handled: false,
-    hostId: _host.id,
-    navigatorOutlet: _popOutlet,
-  );
+  /// Reports the requested partition even if focus moved while Back waited.
+  CCPopOutcome _unhandledPop(String outlet) =>
+      CCPopOutcome(handled: false, hostId: _host.id, navigatorOutlet: outlet);
 
   @override
   /// Whether the rendered root Navigator currently accepts a Pop.
@@ -1142,9 +1151,47 @@ final class CCManagedNavigationAdapter
     final shell = _shellForOutlet(outlet);
     final top = _observerFor('root').topRoute;
     return shell != null &&
+        (_state.activeOutletsByShell[shell.shellId] ?? shell.initialOutlet) ==
+            outlet &&
         top?.settings is _CCManagedShellPage &&
         (top!.settings as _CCManagedShellPage).shellId == shell.shellId &&
         (_host.navigatorKey.currentState?.canPop() ?? false);
+  }
+
+  /// Captures both the committed Entry and the rendered child before awaiting.
+  _CCShellPopTarget? _shellTarget(Route<dynamic> route) {
+    final settings = route.settings;
+    if (settings is! _CCManagedShellPage) return null;
+    final shell = _shells[settings.shellId];
+    if (shell == null) return null;
+    final outlet =
+        _state.activeOutletsByShell[shell.shellId] ?? shell.initialOutlet;
+    final child = _observers[outlet]?.topRoute;
+    return (
+      outlet: outlet,
+      entryId: _topEntryForShellRoute(route)?.backendEntryId,
+      child: child == null ? null : WeakReference(child),
+    );
+  }
+
+  /// Shell identity alone survives branch changes, new children and popups.
+  /// A stale Back must never carry its approval to any of those destinations.
+  bool _stillTargetsShell(
+    Route<dynamic> route,
+    _CCManagedPopOperation operation,
+  ) {
+    final target = operation.shellTarget;
+    if (target == null || _disposed || !route.isCurrent) return false;
+    final current = _shellTarget(route);
+    if (current == null ||
+        current.outlet != target.outlet ||
+        current.entryId != target.entryId)
+      return false;
+    final child = current.child?.target;
+    if (child == null) return target.child == null;
+    return identical(child, target.child?.target) &&
+        child.isCurrent &&
+        child.popDisposition == RoutePopDisposition.bubble;
   }
 
   /// Managed result/guard owner of a structural Shell Route's selected branch.
@@ -1265,17 +1312,10 @@ final class CCManagedNavigationAdapter
     return () => _backendListeners.remove(listener);
   }
 
-  /// Subscribes a Renderer to immutable navigation state changes.
-  void _addStateListener(VoidCallback listener) =>
-      _stateListeners.add(listener);
-
-  /// Removes a Renderer listener; safe after Adapter disposal.
-  void _removeStateListener(VoidCallback listener) =>
-      _stateListeners.remove(listener);
-
   /// Creates root Pages and retained Shell anchors in their shared Stack order.
   List<Page<Object?>> _buildRootPages(
     Page<Object?> Function(_CCManagedEntry) pageFor,
+    Map<LocalKey, Page<Object?>> previousPages,
   ) {
     final layers = <({int order, Page<Object?> page})>[
       if (_foreignAnchors['root'] case final anchor?) anchor,
@@ -1284,13 +1324,16 @@ final class CCManagedNavigationAdapter
     ];
     for (final anchor in _state.shellAnchors.entries) {
       final shellId = anchor.key;
+      final key = ValueKey<String>('ccrouter.managed.shell.$shellId');
+      final previous = previousPages[key];
       layers.add((
         order: anchor.value,
-        page: _CCManagedShellPage(
-          key: ValueKey<String>('ccrouter.managed.shell.$shellId'),
-          shellId: shellId,
-          adapter: this,
-        ),
+        page:
+            previous is _CCManagedShellPage &&
+                identical(previous.adapter, this) &&
+                previous.shellId == shellId
+            ? previous
+            : _CCManagedShellPage(key: key, shellId: shellId, adapter: this),
       ));
     }
     layers.sort((left, right) => left.order.compareTo(right.order));
@@ -1309,15 +1352,17 @@ final class CCManagedNavigationAdapter
     String outlet,
     Page<Object?> Function(_CCManagedEntry) pageFor, {
     WidgetBuilder? baseBuilder,
+    _CCManagedPlaceholderPage? previousBase,
   }) {
     final entries = _entriesForOutlet(outlet);
     final anchor = _foreignAnchors[outlet]?.page;
     if (baseBuilder != null) {
       return [
-        _CCManagedPlaceholderPage(
-          key: ValueKey<String>('ccrouter.managed.base.$outlet'),
-          builder: baseBuilder,
-        ),
+        previousBase ??
+            _CCManagedPlaceholderPage(
+              key: ValueKey<String>('ccrouter.managed.base.$outlet'),
+              child: Builder(builder: baseBuilder),
+            ),
         if (anchor != null) anchor,
         ...entries.map(pageFor),
       ];
@@ -1337,11 +1382,8 @@ final class CCManagedNavigationAdapter
   }
 
   /// Returns the immutable bottom-to-top Entries of [outlet].
-  List<_CCManagedEntry> _entriesForOutlet(String outlet) => List.unmodifiable(
-    _state.entries.where(
-      (entry) => entry.request.placement.navigatorOutlet == outlet,
-    ),
-  );
+  List<_CCManagedEntry> _entriesForOutlet(String outlet) =>
+      _state.byOutlet[outlet] ?? const [];
 
   /// Builds one generated destination and binds its exact Runtime RouteEntry.
   Page<Object?> _buildPage(_CCManagedEntry entry) {
@@ -1415,51 +1457,35 @@ final class CCManagedNavigationAdapter
     );
   }
 
-  /// Adds a result-bearing Entry above the current root Stack.
-  Future<Object?> _push(CCNavigationRequest request) {
+  /// Gives a pushed or replacement Entry its own result channel.
+  Future<Object?> _push(CCNavigationRequest request, {bool replace = false}) {
     final result = Completer<Object?>();
     _results[request.navigationId] = result;
-    _append(request);
+    _append(request, replace: replace);
     return result.future;
   }
 
-  /// Replaces the target Outlet top while preserving the new result channel.
-  Future<Object?> _replace(CCNavigationRequest request) {
-    final result = Completer<Object?>();
-    _results[request.navigationId] = result;
-    final partition = _entriesForOutlet(request.placement.navigatorOutlet);
-    final previous = partition.isEmpty ? null : partition.last;
-    if (previous != null) {
-      _removeEntry(
-        previous,
-        eventKind: CCNavigationBackendEventKind.remove,
-        notify: false,
-      );
-    }
-    _append(
-      request,
-      eventKind: CCNavigationBackendEventKind.replace,
-      previousBackendEntryId: previous?.backendEntryId,
-    );
-    return result.future;
-  }
-
-  /// Appends a managed Entry to its exact Outlet partition.
-  void _append(
-    CCNavigationRequest request, {
-    CCNavigationBackendEventKind eventKind = CCNavigationBackendEventKind.push,
-    String? previousBackendEntryId,
-  }) {
+  /// Replaces an Outlet top in a single commit. Removing the last child in a
+  /// separate commit would discard its Shell's position below a root cover.
+  void _append(CCNavigationRequest request, {bool replace = false}) {
     final entry = _CCManagedEntry(request, order: ++_entrySequence);
-    final outlet = request.placement.navigatorOutlet;
-    final partition = _entriesForOutlet(outlet);
-    final previous = partition.isEmpty ? null : partition.last;
-    _commitForNavigation([..._state.entries, entry], entry);
+    final previous = _entriesForOutlet(
+      request.placement.navigatorOutlet,
+    ).lastOrNull;
+    final next = [..._state.entries];
+    if (replace && previous != null) {
+      next.remove(previous);
+      _retainRouteExit(previous);
+      _finishRemoval(previous, CCNavigationBackendEventKind.remove);
+    }
+    next.add(entry);
+    _commitForNavigation(next, entry, replacing: replace && previous != null);
     _emitEntryEvent(
-      eventKind,
+      replace
+          ? CCNavigationBackendEventKind.replace
+          : CCNavigationBackendEventKind.push,
       entry,
-      previousBackendEntryId:
-          previousBackendEntryId ?? previous?.backendEntryId,
+      previousBackendEntryId: previous?.backendEntryId,
     );
   }
 
@@ -1488,6 +1514,25 @@ final class CCManagedNavigationAdapter
     ];
     final entry = _CCManagedEntry(request, order: ++_entrySequence);
     retained.addAll([...parents, entry]);
+    if (resetHost || outlet == 'root') {
+      // Flutter reconciles the outer Pages on the next build. Freeze only
+      // mounted Shells that this transaction actually removes, before clearing
+      // their logical entries. A Reset into the same Shell keeps its owner.
+      final retainedShell = _shellForOutlet(outlet)?.shellId;
+      for (final route
+          in _observers['root']?._liveRoutes ?? const <Route<dynamic>>{}) {
+        final page = route.settings;
+        if (page is _CCManagedShellPage &&
+            page.shellId != retainedShell &&
+            _state.shellAnchors.containsKey(page.shellId) &&
+            route is TransitionRoute<Object?>) {
+          _captureShellExit(route, _shells[page.shellId]!);
+        }
+      }
+    }
+    for (final affected in removed.followedBy(parents)) {
+      _markOutletChanged(affected.request.placement.navigatorOutlet);
+    }
     _commitForNavigation(
       retained,
       entry,
@@ -1523,13 +1568,24 @@ final class CCManagedNavigationAdapter
   }) {
     if (!_state.entries.contains(entry)) return;
     if (preserveRenderLifetime) _retainRouteExit(entry);
+    _markOutletChanged(entry.request.placement.navigatorOutlet);
     final next = [..._state.entries]..remove(entry);
     _state = _copyState(entries: next);
+    _finishRemoval(entry, eventKind, result: result);
+    if (notify) _notifyStateListeners();
+  }
+
+  /// Ends the old result and observer correlation exactly once. Rendering
+  /// remains owned by the outgoing Route until its transition completes.
+  void _finishRemoval(
+    _CCManagedEntry entry,
+    CCNavigationBackendEventKind eventKind, {
+    Object? result,
+  }) {
     _renderedRoutes.remove(entry.backendEntryId);
     _pendingRemovalResults.remove(entry.backendEntryId);
     _completeResult(entry.request.navigationId, result);
     _emitEntryEvent(eventKind, entry);
-    if (notify) _notifyStateListeners();
   }
 
   /// Tracks only a live outgoing transition, never a retained empty anchor.
@@ -1579,12 +1635,39 @@ final class CCManagedNavigationAdapter
     List<_CCManagedEntry> entries,
     _CCManagedEntry entry, {
     bool clearActiveShell = false,
+    bool replacing = false,
   }) {
     final placement = entry.request.placement;
+    _markOutletChanged(placement.navigatorOutlet);
     final shellId = _shellForOutlet(placement.navigatorOutlet)?.shellId;
+    // A covered Shell keeps its root position and cannot claim Back focus.
+    // Foreground split layouts still select their replacement's branch.
+    if (replacing &&
+        shellId != null &&
+        _state.shellAnchors.containsKey(shellId) &&
+        (_state.activeShellId != shellId || _rootCoversLayout)) {
+      _state = _copyState(entries: entries);
+      _notifyStateListeners();
+      return;
+    }
     if (shellId != null) {
-      for (final exit in _shellRenderExits.values) {
-        if (exit.shellId == shellId) exit.retireProjection();
+      if (_state.activeOutletsByShell[shellId] != placement.navigatorOutlet) {
+        _changedShells.add(shellId);
+      }
+      for (final item in _shellRenderExits.entries.toList()) {
+        final exit = item.value;
+        if (exit.shellId != shellId || exit.projectionRetired) continue;
+        if (_observers['root']?._liveRoutes.contains(item.key) == true) {
+          // Re-entry before Flutter saw the removal reuses the outer Route.
+          // Replay updates skipped by the frozen children, including siblings.
+          for (final outlet in _shells[shellId]!.outlets) {
+            _markOutletChanged(outlet);
+          }
+          exit.complete();
+        } else {
+          exit.retireProjection();
+        }
+        _changedShells.add(shellId);
       }
     }
     final anchors = clearActiveShell
@@ -1616,23 +1699,33 @@ final class CCManagedNavigationAdapter
     _notifyStateListeners();
   }
 
+  /// A nested Navigator can outlive its last Managed Entry after native replacement.
+  bool _hasShellContent(String shellId, List<_CCManagedEntry> entries) {
+    final outlets = _shells[shellId]!.outlets;
+    return entries.any(
+          (entry) => outlets.contains(entry.request.placement.navigatorOutlet),
+        ) ||
+        outlets.any(
+          (outlet) =>
+              _foreignAnchors.containsKey(outlet) ||
+              _observers[outlet]?.foreignEntries.isNotEmpty == true,
+        );
+  }
+
   /// Copies state, retiring empty Shell anchors and restoring the revealed one.
   _CCManagedNavigationState _copyState({
     required List<_CCManagedEntry> entries,
     bool clearActiveShell = false,
     String? focusedOutlet,
+    String? exitingShellId,
     Set<String>? visibleOutlets,
     Map<String, String>? activeOutletsByShell,
   }) {
     final anchors = <String, int>{
       if (!clearActiveShell)
         for (final anchor in _state.shellAnchors.entries)
-          if (entries.any(
-                (entry) => _shells[anchor.key]!.outlets.contains(
-                  entry.request.placement.navigatorOutlet,
-                ),
-              ) ||
-              _shells[anchor.key]!.outlets.any(_foreignAnchors.containsKey))
+          if (anchor.key != exitingShellId &&
+              _hasShellContent(anchor.key, entries))
             anchor.key: anchor.value,
     };
     final activeShell = _CCManagedNavigationState.topShell(anchors);
@@ -1657,10 +1750,86 @@ final class CCManagedNavigationAdapter
     );
   }
 
-  /// Notifies a stable copy so listeners may detach during callbacks.
+  /// The Shell must keep a protected Navigator mounted even after its last
+  /// business Entry closes. The anchor itself owns no result or Route Scope.
+  bool _outletOccupied(String outlet) =>
+      _state.byOutlet.containsKey(outlet) ||
+      _foreignAnchors.containsKey(outlet);
+
+  /// Only the unretired Shell owns its child keys during the reverse transition.
+  /// A same-frame re-entry retires that projection before publishing new Pages.
+  List<Page<Object?>>? _frozenPagesFor(String outlet) {
+    for (final exit in _shellRenderExits.values) {
+      final pages = exit.pages?[outlet];
+      if (pages != null) return pages;
+    }
+    return null;
+  }
+
+  /// Batches all removals and insertions belonging to one navigation commit.
+  /// Only names and occupancy flags survive a deferred foreign-anchor release.
+  void _markOutletChanged(String outlet) {
+    _changedOutlets.putIfAbsent(outlet, () => _outletOccupied(outlet));
+  }
+
+  /// Only the relative position among root Pages and other Shells matters
+  /// when a navigation transaction assigns fresh structural order tokens.
+  bool _shellLayersChanged(Map<String, int> next) {
+    final previous = _publishedAnchors;
+    if (previous.length != next.length) return true;
+    for (final anchor in next.entries) {
+      final before = previous[anchor.key];
+      if (before == null) return true;
+      final after = anchor.value;
+      if (before == after) continue;
+      bool crossed(int order) => (order < before) != (order < after);
+      if (_foreignAnchors['root'] case final root?) {
+        if (crossed(root.order)) return true;
+      }
+      if (_entriesForOutlet('root').any((entry) => crossed(entry.order))) {
+        return true;
+      }
+      for (final other in previous.entries) {
+        final current = next[other.key];
+        if (current == null || (other.value < before) != (current < after)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /// Resolves the affected subscribers once, before invoking external callbacks.
+  /// A reentrant navigation starts with an independent, empty change set.
   void _notifyStateListeners() {
+    if (!_changedOutlets.containsKey('root') &&
+        _shellLayersChanged(_state.shellAnchors)) {
+      _markOutletChanged('root');
+    }
+    _publishedAnchors = _state.shellAnchors;
+    final listeners = <VoidCallback>[];
+    final order = _locationEntry?.order;
+    if (_locationOrder != order) {
+      _locationOrder = order;
+      if (_onLocationChanged case final listener?) listeners.add(listener);
+    }
+    for (final change in _changedOutlets.entries) {
+      final outlet = change.key;
+      if (change.value != _outletOccupied(outlet)) {
+        final shell = _shellForOutlet(outlet);
+        if (shell != null) _changedShells.add(shell.shellId);
+      }
+      if (_frozenPagesFor(outlet) == null) {
+        _outletListeners.collect(outlet, listeners);
+      }
+    }
+    for (final shell in _changedShells) {
+      _shellListeners.collect(shell, listeners);
+    }
+    _changedOutlets.clear();
+    _changedShells.clear();
     _emitVisibleOutlets();
-    for (final listener in _stateListeners.toList()) {
+    for (final listener in listeners) {
       listener();
     }
   }
@@ -1727,9 +1896,19 @@ final class CCManagedNavigationAdapter
   }
 
   /// Selects [outlet] for context-free Back without changing Shell activation.
-  void _focusOutlet(String outlet) {
+  void _focusOutlet(String outlet, {bool fromFocus = false}) {
     if (_disposed || _state.focusedOutlet == outlet) return;
     if (!_host.containsOutlet(outlet)) return;
+    // A replacement Route may request focus inside a covered Navigator.
+    // Explicit layouts can list Outlets from multiple retained Shells.
+    if (fromFocus) {
+      final shell = _shellForOutlet(outlet);
+      if (shell != null &&
+          (shell.shellId != _state.activeShellId ||
+              !_effectiveVisibleOutlets.contains(outlet))) {
+        return;
+      }
+    }
     _state = _CCManagedNavigationState.withFocus(_state, outlet);
     _predictiveBackBridge?.invalidateInactiveOutlets();
     _emitVisibleOutlets();
@@ -1746,8 +1925,10 @@ final class CCManagedNavigationAdapter
         'Managed Shell "$shellId" cannot activate Outlet "$outlet".',
       );
     }
+    final selectionChanged = _state.activeOutletsByShell[shellId] != outlet;
+    if (selectionChanged) _changedShells.add(shellId);
     final layoutChanged =
-        _state.activeOutletsByShell[shellId] != outlet ||
+        selectionChanged ||
         (!_hasExplicitVisibleOutlets &&
             (_state.visibleOutlets.length != 1 ||
                 !_state.visibleOutlets.contains(outlet)));
@@ -1797,8 +1978,12 @@ final class CCManagedNavigationAdapter
     _emitVisibleOutlets();
   }
 
-  /// Reports whether one declared Shell Outlet already owns managed Entries.
-  bool _shellHasEntries(String shellId, String outlet) {
+  /// Checks the live or exiting layout after validating Shell ownership.
+  bool _shellHasEntries(
+    String shellId,
+    String outlet,
+    Set<String>? exitingOutlets,
+  ) {
     _ensureAvailable();
     final shell = _shells[shellId];
     if (shell == null || !shell.outlets.contains(outlet)) {
@@ -1806,35 +1991,71 @@ final class CCManagedNavigationAdapter
         'Managed Shell "$shellId" does not declare Outlet "$outlet".',
       );
     }
-    return _state.entries.any(
-      (entry) => entry.request.placement.navigatorOutlet == outlet,
-    );
+    return exitingOutlets?.contains(outlet) ?? _outletOccupied(outlet);
   }
 
-  /// Handles accepted Page removal in either Flutter observer callback order.
+  /// Falls back to Page removal when no observer claimed the exit.
   ///
-  /// A live Route supplies its native result and outgoing render lifetime;
-  /// callbacks without a rendered Route use the already recorded removal.
+  /// Flutter 3.44.9 calls onDidRemovePage before NavigatorObserver.didPop.
+  /// Keep the Entry available through that synchronous notification so the
+  /// observer can capture its receipt, exit lifetime and actual Route result.
   void _didRemovePage(Page<Object?> page) {
     if (page is! _CCManagedPage && page is! _CCManagedGuardedPage) return;
     final entry = _entryForPageKey(page.key);
-    if (entry == null || _externalPops.contains(entry.backendEntryId)) return;
-    // Flutter may call onDidRemovePage before NavigatorObserver.didPop. Route
-    // completion remains the authority for the native result in either order.
-    final route = _renderedRoutes[entry.backendEntryId]?.target;
-    if (route != null) {
-      _didPopRoute(route);
-      return;
-    }
-    _removeEntry(
-      entry,
-      result: _pendingRemovalResults.remove(entry.backendEntryId),
-      eventKind: CCNavigationBackendEventKind.pop,
+    if (entry == null) return;
+    scheduleMicrotask(() {
+      if (_disposed) return;
+      _removeEntry(
+        entry,
+        result: _pendingRemovalResults[entry.backendEntryId],
+        eventKind: CCNavigationBackendEventKind.pop,
+      );
+    });
+  }
+
+  /// Keeps a mounted Shell visually intact until its structural Route exits.
+  /// Declarative replacement can still be reversed before the next build.
+  void _captureShellExit(
+    TransitionRoute<Object?> route,
+    CCNavigationShell shell,
+  ) {
+    if (_shellRenderExits.containsKey(route)) return;
+    final exit = _CCManagedShellRenderExit(
+      shellId: shell.shellId,
+      occupiedOutlets: Set.unmodifiable(shell.outlets.where(_outletOccupied)),
+      activeOutlet:
+          _state.activeOutletsByShell[shell.shellId] ?? shell.initialOutlet,
+      pages: {
+        for (final outlet in shell.outlets)
+          outlet:
+              _host.navigatorKeyFor(outlet).currentState?.widget.pages ??
+              [
+                _CCManagedPlaceholderPage(
+                  key: ValueKey('ccrouter.managed.placeholder.$outlet'),
+                ),
+              ],
+      },
+      onComplete: () => _shellRenderExits.remove(route),
+    );
+    _shellRenderExits[route] = exit;
+    _changedShells.add(shell.shellId);
+  }
+
+  /// Starts the completion wait only after Flutter confirms the removal.
+  /// A same-frame reversal never leaves a callback on the retained Route.
+  void _watchShellExit(TransitionRoute<Object?> route) {
+    final exit = _shellRenderExits[route];
+    if (exit == null) return;
+    unawaited(
+      route.completed.then<void>(
+        (_) => exit.complete(),
+        onError: (Object _, StackTrace __) => exit.complete(),
+      ),
     );
   }
 
-  /// Applies one Navigator-confirmed Pop before its Route correlation is lost.
-  void _didPopRoute(Route<dynamic> route) {
+  /// Records a native Pop, removal or replacement before its Route correlation is lost.
+  void _didExitRoute(Route<dynamic> route, CCNavigationBackendEventKind kind) {
     final settings = route.settings;
     if (settings is _CCManagedShellPage) {
       final outlets = _shells[settings.shellId]?.outlets;
@@ -1847,104 +2068,62 @@ final class CCManagedNavigationAdapter
           .toList();
       // A declarative removal only confirms an already committed transaction;
       // do not notify Router from Navigator.didUpdateWidget/build again.
-      if (removed.isEmpty) return;
+      if (!_state.shellAnchors.containsKey(settings.shellId)) {
+        if (route is TransitionRoute<Object?>) _watchShellExit(route);
+        return;
+      }
       final selected = _topEntryForShellRoute(route);
+      // An explicit outer exit wins over any still-rendered foreign children.
+      _state = _copyState(
+        entries: _state.entries,
+        exitingShellId: settings.shellId,
+      );
       if (route is TransitionRoute<Object?>) {
-        final shell = _shells[settings.shellId]!;
-        final exit = _CCManagedShellRenderExit(
-          shellId: shell.shellId,
-          activeOutlet:
-              _state.activeOutletsByShell[shell.shellId] ?? shell.initialOutlet,
-          pages: {
-            for (final outlet in outlets)
-              outlet: List<Page<Object?>>.of(
-                _host.navigatorKeyFor(outlet).currentState?.widget.pages ??
-                    [
-                      _CCManagedPlaceholderPage(
-                        key: ValueKey('ccrouter.managed.placeholder.$outlet'),
-                      ),
-                    ],
-              ),
-          },
-          onComplete: () => _shellRenderExits.remove(route),
-        );
-        _shellRenderExits[route] = exit;
-        unawaited(
-          route.completed.then<void>(
-            (_) => exit.complete(),
-            onError: (Object _, StackTrace __) => exit.complete(),
-          ),
-        );
+        _captureShellExit(route, _shells[settings.shellId]!);
+        _watchShellExit(route);
         for (final entry in removed) {
           if (_renderedRoutes[entry.backendEntryId]?.target != null) {
             _retainRouteExit(entry, outerRoute: route);
           }
         }
       }
-      void removeEntries(Object? result) {
-        if (_disposed) return;
-        for (final entry in removed.reversed) {
-          _removeEntry(
-            entry,
-            result: identical(entry, selected) ? result : null,
-            eventKind: CCNavigationBackendEventKind.pop,
-            notify: false,
-          );
-        }
-        _notifyStateListeners();
+      final result = selected == null ? null : _exitResult(selected, route);
+      for (final entry in removed.reversed) {
+        _removeEntry(
+          entry,
+          result: identical(entry, selected) ? result : null,
+          eventKind: kind,
+          notify: false,
+        );
       }
-
-      if (selected != null &&
-          _pendingRemovalResults.containsKey(selected.backendEntryId)) {
-        removeEntries(_pendingRemovalResults.remove(selected.backendEntryId));
-      } else {
-        unawaited(route.popped.then(removeEntries));
-      }
+      _notifyStateListeners();
       return;
     }
     final entry = _entryForRoute(route);
-    if (entry == null || _externalPops.contains(entry.backendEntryId)) return;
-    // Native Pop results arrive in a microtask, after observer unmount. Capture
-    // the exit signal now so outgoing rebuilds retain their exact Scope.
-    _retainRouteExit(entry);
-    if (!_pendingRemovalResults.containsKey(entry.backendEntryId)) {
-      _externalPops.add(entry.backendEntryId);
-      unawaited(
-        route.popped.then((result) {
-          _externalPops.remove(entry.backendEntryId);
-          if (!_disposed) {
-            _removeEntry(
-              entry,
-              result: result,
-              eventKind: CCNavigationBackendEventKind.pop,
-            );
-          }
-        }),
-      );
-      return;
-    }
-    _removeEntry(
-      entry,
-      result: _pendingRemovalResults.remove(entry.backendEntryId),
-      eventKind: CCNavigationBackendEventKind.pop,
-    );
+    if (entry == null) return;
+    _removeEntry(entry, result: _exitResult(entry, route), eventKind: kind);
   }
+
+  /// Adopts the exact Route result even if Flutter completes it after didReplace.
+  /// A pending Runtime result (including null) already owns its exact channel.
+  FutureOr<Object?> _exitResult(_CCManagedEntry entry, Route<dynamic> route) =>
+      _pendingRemovalResults.containsKey(entry.backendEntryId)
+      ? _pendingRemovalResults.remove(entry.backendEntryId)
+      : route.popped;
 
   /// Retains a weak correlation while [route] belongs to a managed Page.
   void _didMountRoute(Route<dynamic> route) {
     final entry = _entryForRoute(route);
     if (entry != null) {
       _renderedRoutes[entry.backendEntryId] = WeakReference(route);
-      if (_routeRequiresPopGuard(entry.request.routeId)) {
-        _installManagedPopGuard(route);
-      }
+      if (route is _CCManagedPopGate<Object?>) route._owner = this;
     }
   }
 
   /// Drops a rendered correlation without mutating Store ownership.
   void _didUnmountRoute(Route<dynamic> route) {
     _pendingPops[route]?.retire();
-    _removeManagedPopGuard(route);
+    if (route is _CCManagedPopGate<Object?>) route._owner = null;
     final entry = _entryForRoute(route);
     if (entry != null) _renderedRoutes.remove(entry.backendEntryId);
   }
@@ -1953,181 +2132,33 @@ final class CCManagedNavigationAdapter
   bool _routeRequiresPopGuard(String routeId) =>
       _routes[routeId]?.hasPopGuard ?? false;
 
-  /// Opens only the exact approved Route; another Outlet keeps its own gate.
-  void _setManagedPopEntryCanPop(Route<dynamic> route, bool value) {
-    if (value) {
-      _runtimeGuardedPopRoutes.add(route);
-    } else {
-      _runtimeGuardedPopRoutes.remove(route);
-    }
-    _managedPopGuardEntries[route]?.canPopNotifier.value = value;
-  }
-
-  /// Opens one guarded Route only when gesture-time Runtime policy allows it.
-  bool _prepareManagedPopGesture(Route<dynamic> route) {
-    final modalRoute = route is ModalRoute<Object?> ? route : null;
-    final entry = modalRoute == null
-        ? null
-        : _managedPopGuardEntries[modalRoute];
-    if (_disposed ||
-        !_hasPopGuardEvaluator ||
-        modalRoute == null ||
-        entry == null ||
-        !modalRoute.isCurrent) {
-      return false;
-    }
-    if (entry.canPopNotifier.value) return true;
-    final decision = _evaluateNativePopGuard(
-      CCPopTrigger.gesture,
-      _nativePopTarget(route),
+  /// Retires empty Shells and releases popup anchors after their last cover leaves.
+  void _releaseForeignAnchors({Route<dynamic>? exited}) {
+    if (_disposed) return;
+    final retireShell = _state.shellAnchors.keys.any(
+      (id) => !_hasShellContent(id, _state.entries),
     );
-    if (decision is! CCPopAllow ||
-        _disposed ||
-        !modalRoute.isCurrent ||
-        !identical(_managedPopGuardEntries[modalRoute], entry)) {
-      return false;
-    }
-    entry.canPopNotifier.value = true;
-    _scheduleManagedPopGestureGateClose(modalRoute, entry);
-    return true;
-  }
-
-  /// Closes a prepared gate when no interactive gesture retained ownership.
-  void _scheduleManagedPopGestureGateClose(
-    ModalRoute<Object?> route,
-    _CCManagedPopEntry entry,
-  ) {
-    final binding = WidgetsBinding.instance;
-    binding.addPostFrameCallback((_) {
-      if (_disposed || route.navigator?.userGestureInProgress == true) return;
-      if (identical(_managedPopGuardEntries[route], entry)) {
-        entry.canPopNotifier.value = false;
+    if (!retireShell && _foreignAnchors.isEmpty) return;
+    final rootHasForeign =
+        _observers['root']?.foreignEntries.isNotEmpty == true;
+    // Native removal or replacement of the base is final, even when its
+    // covering Route remains. Reject copied keys from application Pages.
+    final exitedKey = switch (exited?.settings) {
+      final _CCManagedPage page => page.key,
+      final _CCManagedGuardedPage page => page.key,
+      _ => null,
+    };
+    final removed = _foreignAnchors.keys.where((outlet) {
+      if (exitedKey != null &&
+          identical(_foreignAnchors[outlet]!.page.key, exitedKey)) {
+        return true;
       }
-    });
-    // Eligibility can be queried between frames. Schedule the cleanup frame so
-    // a declined recognizer start cannot leave this temporary gate open.
-    binding.scheduleFrame();
-  }
-
-  /// Restores the conservative gate after an iOS gesture cancels or finishes.
-  void _didStopUserGesture(Route<dynamic>? route) {
-    final modalRoute = route is ModalRoute<Object?> ? route : null;
-    final entry = modalRoute == null
-        ? null
-        : _managedPopGuardEntries[modalRoute];
-    if (entry != null) entry.canPopNotifier.value = false;
-  }
-
-  /// Installs a conservative system-back gate after Route correlation.
-  ///
-  /// Generated default iOS Routes evaluate Runtime policy synchronously from
-  /// their gesture eligibility hook. Other presentation families keep this
-  /// gate closed; a rejected system back reaches the PopEntry callback, which
-  /// evaluates policy and retries only the same current Route when allowed.
-  void _installManagedPopGuard(Route<dynamic> route) {
-    if (!_hasPopGuardEvaluator || route is! ModalRoute<Object?>) return;
-    if (_managedPopGuardEntries.containsKey(route) ||
-        _pendingManagedPopGuardRoutes.contains(route)) {
-      return;
-    }
-    _pendingManagedPopGuardRoutes.add(route);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!_pendingManagedPopGuardRoutes.remove(route)) return;
-      if (_disposed || !_hasPopGuardEvaluator || !route.isActive) return;
-      _attachManagedPopGuard(route);
-    });
-  }
-
-  /// Registers one closed PopEntry after the Route's ModalScope is mounted.
-  void _attachManagedPopGuard(ModalRoute<Object?> route) {
-    if (!_hasPopGuardEvaluator || _managedPopGuardEntries.containsKey(route)) {
-      return;
-    }
-    late final _CCManagedPopEntry entry;
-    entry = _CCManagedPopEntry(
-      onInvoked: (didPop, result) {
-        if (didPop ||
-            _runtimeGuardedPopRoutes.contains(route) ||
-            entry.retrying)
-          return;
-        _retryManagedSystemPop(route, entry, result);
-      },
-    );
-    route.registerPopEntry(entry);
-    _managedPopGuardEntries[route] = entry;
-  }
-
-  /// Retries the same guarded Route after synchronous Runtime approval.
-  void _retryManagedSystemPop(
-    ModalRoute<Object?> route,
-    _CCManagedPopEntry entry,
-    Object? result,
-  ) {
-    final navigator = route.navigator;
-    if (_disposed ||
-        !_hasPopGuardEvaluator ||
-        navigator == null ||
-        !route.isCurrent) {
-      return;
-    }
-    entry.retrying = true;
-    try {
-      final decision = _evaluateNativePopGuard(
-        CCPopTrigger.system,
-        _nativePopTarget(route),
-      );
-      if (decision is! CCPopAllow ||
-          _disposed ||
-          !route.isCurrent ||
-          !identical(route.navigator, navigator) ||
-          !identical(_managedPopGuardEntries[route], entry)) {
-        return;
-      }
-      entry.canPopNotifier.value = true;
-      if (route.popDisposition != RoutePopDisposition.pop) return;
-      navigator.pop<Object?>(result);
-    } finally {
-      entry.retrying = false;
-      if (identical(_managedPopGuardEntries[route], entry)) {
-        entry.canPopNotifier.value = false;
-      }
-    }
-  }
-
-  /// Removes one Route-scoped gate after Flutter releases the Route.
-  void _removeManagedPopGuard(Route<dynamic> route) {
-    _pendingManagedPopGuardRoutes.remove(route);
-    final modalRoute = route is ModalRoute<Object?> ? route : null;
-    if (modalRoute == null) return;
-    final entry = _managedPopGuardEntries.remove(modalRoute);
-    if (entry == null) return;
-    if (modalRoute.isActive) modalRoute.unregisterPopEntry(entry);
-    entry.dispose();
-  }
-
-  /// Releases every pending and registered Route gate during unbinding.
-  void _removeAllManagedPopGuards() {
-    _pendingManagedPopGuardRoutes.clear();
-    final entries = _managedPopGuardEntries.entries.toList();
-    _managedPopGuardEntries.clear();
-    for (final entry in entries) {
-      if (entry.key.isActive) entry.key.unregisterPopEntry(entry.value);
-      entry.value.dispose();
-    }
-  }
-
-  /// Retires empty boundaries only after both local and covering popups leave.
-  void _releaseForeignAnchors() {
-    if (_disposed || _foreignAnchors.isEmpty) return;
-    final rootHasForeign = _observerFor('root').foreignEntries.isNotEmpty;
-    final removed = _foreignAnchors.keys
-        .where(
-          (outlet) =>
-              !rootHasForeign && _observerFor(outlet).foreignEntries.isEmpty,
-        )
-        .toList();
-    if (removed.isEmpty) return;
+      return !rootHasForeign &&
+          _observers[outlet]?.foreignEntries.isNotEmpty != true;
+    }).toList();
+    if (!retireShell && removed.isEmpty) return;
     for (final outlet in removed) {
+      _markOutletChanged(outlet);
       _foreignAnchors.remove(outlet);
     }
     _state = _copyState(entries: _state.entries);
@@ -2172,7 +2203,7 @@ final class CCManagedNavigationAdapter
   }
 
   /// Completes and releases one optional typed result channel exactly once.
-  void _completeResult(String navigationId, Object? result) {
+  void _completeResult(String navigationId, FutureOr<Object?> result) {
     final completer = _results.remove(navigationId);
     if (completer != null && !completer.isCompleted) completer.complete(result);
   }
@@ -2319,9 +2350,7 @@ final class CCManagedNavigationAdapter
     _routes.clear();
     _popGuardEvaluator = null;
     _scopedPopGuardEvaluator = null;
-    _removeAllManagedPopGuards();
     _renderedRoutes.clear();
-    _externalPops.clear();
     for (final exit in _routeExits.values.toList()) {
       exit.complete();
     }
@@ -2337,18 +2366,55 @@ final class CCManagedNavigationAdapter
       operation.retire();
     }
     _pendingPops.clear();
-    _runtimeGuardedPopRoutes.clear();
     for (final observer in _observers.values) {
       observer.clear();
     }
     _observers.clear();
     _shells.clear();
     _state = const _CCManagedNavigationState.empty();
-    _notifyStateListeners();
-    _stateListeners.clear();
+    _changedOutlets.clear();
+    _changedShells.clear();
+    _publishedAnchors = const {};
+    _emitVisibleOutlets();
+    if (_locationOrder != null) _onLocationChanged?.call();
+    _onLocationChanged = null;
+    _outletListeners.retire();
+    _shellListeners.retire();
     _backendListeners.clear();
     _predictiveBackBridge?.dispose();
     _predictiveBackFallbacks.clear();
+  }
+}
+
+/// Indexes mounted projection listeners without retaining detached renderers.
+final class _CCManagedSubscriptions {
+  /// A generation being unmounted can overlap its successor.
+  final Map<String, Set<VoidCallback>> _byId = {};
+
+  /// Attaches a callback to the exact partition rendered by its owner.
+  void add(String id, VoidCallback listener) =>
+      (_byId[id] ??= {}).add(listener);
+
+  /// An old generation may only detach its own callback.
+  void remove(String id, VoidCallback listener) {
+    final listeners = _byId[id];
+    if (listeners == null) return;
+    listeners.remove(listener);
+    if (listeners.isEmpty) _byId.remove(id);
+  }
+
+  /// Copies only affected listeners so they can detach during dispatch.
+  void collect(String id, List<VoidCallback> target) {
+    if (_byId[id] case final listeners?) target.addAll(listeners);
+  }
+
+  /// Shutdown invalidates every projection, including frozen outgoing Routes.
+  void retire() {
+    final listeners = _byId.values.expand((group) => group).toList();
+    _byId.clear();
+    for (final listener in listeners) {
+      listener();
+    }
   }
 }
 
@@ -2362,9 +2428,9 @@ final class _CCManagedNavigationState {
     required this.focusedOutlet,
     required Set<String> visibleOutlets,
     required Map<String, String> activeOutletsByShell,
-  }) : projectionRevision = revision,
-       shellAnchors = Map.unmodifiable(shellAnchors),
+  }) : shellAnchors = Map.unmodifiable(shellAnchors),
        entries = List.unmodifiable(entries),
+       byOutlet = _partition(entries),
        visibleOutlets = Set.unmodifiable(visibleOutlets),
        activeOutletsByShell = Map.unmodifiable(activeOutletsByShell);
 
@@ -2373,8 +2439,8 @@ final class _CCManagedNavigationState {
     _CCManagedNavigationState previous,
     this.focusedOutlet,
   ) : revision = previous.revision + 1,
-      projectionRevision = previous.projectionRevision,
       entries = previous.entries,
+      byOutlet = previous.byOutlet,
       shellAnchors = previous.shellAnchors,
       visibleOutlets = previous.visibleOutlets,
       activeOutletsByShell = previous.activeOutletsByShell;
@@ -2382,8 +2448,8 @@ final class _CCManagedNavigationState {
   /// Creates the unattached empty state.
   const _CCManagedNavigationState.empty()
     : revision = 0,
-      projectionRevision = 0,
       entries = const [],
+      byOutlet = const {},
       shellAnchors = const {},
       focusedOutlet = 'root',
       visibleOutlets = const {'root'},
@@ -2392,10 +2458,24 @@ final class _CCManagedNavigationState {
   /// Monotonic version incremented for every committed mutation.
   final int revision;
 
-  /// Most recent revision that can change the Navigator Page projection.
-  final int projectionRevision;
+  /// Groups Entries once per commit so renderers only inspect their own stack.
+  static Map<String, List<_CCManagedEntry>> _partition(
+    List<_CCManagedEntry> entries,
+  ) {
+    final groups = <String, List<_CCManagedEntry>>{};
+    for (final entry in entries) {
+      (groups[entry.request.placement.navigatorOutlet] ??= []).add(entry);
+    }
+    return Map.unmodifiable({
+      for (final entry in groups.entries)
+        entry.key: List<_CCManagedEntry>.unmodifiable(entry.value),
+    });
+  }
 
-  /// Managed root Entries in bottom-to-top order.
+  /// Immutable partitions shared by Shell occupancy checks and Navigators.
+  final Map<String, List<_CCManagedEntry>> byOutlet;
+
+  /// Managed Entries in bottom-to-top order across Outlets.
   final List<_CCManagedEntry> entries;
 
   /// Retained structural root layers, each owned by its Shell's live Entries.
@@ -2449,7 +2529,8 @@ final class _CCManagedEntry {
   /// Stable identity exposed through backend events and Pop outcomes.
   final String backendEntryId;
 
-  /// Stable declarative Page identity used by Navigator reconciliation.
+  /// Flutter reconciles by value. The renderer compares by identity because
+  /// only this immutable Entry owns this exact key and its bound Route Scope.
   final ValueKey<String> pageKey;
 }
 
@@ -2511,7 +2592,7 @@ final class _CCManagedRouterDelegate
     required this.initialLocationIsExternal,
     required this.initializeFromRouteInformation,
   }) {
-    adapter._addStateListener(_onStateChanged);
+    adapter._onLocationChanged = _onStateChanged;
   }
 
   /// Store and Runtime Adapter whose state this delegate renders.
@@ -2602,12 +2683,17 @@ final class _CCManagedRouterDelegate
     trigger: CCPopTrigger.system,
   )).handled;
 
-  @override
-  /// Builds one declarative root Navigator from the latest immutable state.
-  Widget build(BuildContext context) =>
-      _CCManagedNavigatorRenderer(adapter: adapter, outlet: 'root');
+  /// Keeps Router URL notifications independent from root Page projection.
+  late final _root = _CCManagedNavigatorRenderer(
+    adapter: adapter,
+    outlet: 'root',
+  );
 
-  /// Rebuilds Router and reports a possible URL projection change.
+  @override
+  /// The root renderer observes its own stack, including same-URI mutations.
+  Widget build(BuildContext context) => _root;
+
+  /// Reports each new location Entry, skipping mutations behind it.
   void _onStateChanged() {
     if (!_disposed) notifyListeners();
   }
@@ -2619,7 +2705,7 @@ final class _CCManagedRouterDelegate
     _disposed = true;
     _routeInformationCancellation?.cancel();
     _routeInformationCancellation = null;
-    adapter._removeStateListener(_onStateChanged);
+    adapter._onLocationChanged = null;
     super.dispose();
   }
 }
@@ -2640,18 +2726,87 @@ final class _CCManagedShellPage extends Page<Object?> {
   final CCManagedNavigationAdapter adapter;
 
   @override
-  /// Creates a normal full-screen structural Route.
-  Route<Object?> createRoute(BuildContext context) => PageRouteBuilder<Object?>(
-    settings: this,
-    pageBuilder: (_, _, _) =>
-        _CCManagedShellSurface(adapter: adapter, shellId: shellId),
-  );
+  /// Matches the Host route family so a covering Page does not insert and
+  /// remove transition wrappers around the entire Shell Navigator subtree.
+  Route<Object?> createRoute(BuildContext context) {
+    late final PageRoute<Object?> route;
+    late final surface = _CCManagedShellSurface(
+      adapter: adapter,
+      shellId: shellId,
+      route: route,
+    );
+    Widget buildShell(BuildContext _) => surface;
+    route = CCFlutterRouteFactory._usesCupertinoRouteFamily(context)
+        ? _CCCupertinoShellRoute(settings: this, builder: buildShell)
+        : _CCMaterialShellRoute(settings: this, builder: buildShell);
+    return route;
+  }
+}
+
+/// Keeps the structural Shell stationary on entry, with the same transition
+/// wrapper at rest and while the next platform Page covers or reveals it.
+mixin _CCShellTransition on PageRoute<Object?> {
+  @override
+  /// Revalidate the exact child after Flutter awaits the outer willPop.
+  /// Unrelated native calls never inherit the pending Runtime operation.
+  RoutePopDisposition get popDisposition {
+    final adapter = (settings as _CCManagedShellPage).adapter;
+    final operation = adapter._pendingPops[this];
+    if (operation != null &&
+        identical(Zone.current[_CCManagedPopOperation.zoneKey], operation) &&
+        !adapter._stillTargetsShell(this, operation)) {
+      return RoutePopDisposition.doNotPop;
+    }
+    return super.popDisposition;
+  }
+
+  @override
+  /// A Shell has no primary transition and must not animate the prior Page.
+  bool canTransitionFrom(TransitionRoute<dynamic> previousRoute) => false;
+
+  @override
+  /// Only the secondary transition belongs to the structural surface.
+  Widget buildTransitions(
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+    Widget child,
+  ) =>
+      delegatedTransition?.call(
+        context,
+        animation,
+        secondaryAnimation,
+        allowSnapshotting,
+        child,
+      ) ??
+      child;
+}
+
+/// Structural route matching the Material Host's platform transition.
+final class _CCMaterialShellRoute extends MaterialPageRoute<Object?>
+    with _CCShellTransition {
+  /// Builds the Shell once while keeping platform secondary transitions.
+  _CCMaterialShellRoute({required super.settings, required super.builder});
+}
+
+/// Structural route matching a Cupertino Host's platform transition.
+final class _CCCupertinoShellRoute extends CupertinoPageRoute<Object?>
+    with _CCShellTransition {
+  /// Builds the Shell once while keeping Cupertino secondary transitions.
+  _CCCupertinoShellRoute({required super.settings, required super.builder});
 }
 
 /// Reactive Shell renderer retained by the structural Route.
 final class _CCManagedShellSurface extends StatefulWidget {
   /// Creates a surface bound to one Store and Shell.
-  const _CCManagedShellSurface({required this.adapter, required this.shellId});
+  const _CCManagedShellSurface({
+    required this.adapter,
+    required this.shellId,
+    required this.route,
+  });
+
+  /// Exact outer Route used to locate its exit without observing ModalRoute.
+  final PageRoute<Object?> route;
 
   /// Store whose revision drives child Navigator Pages.
   final CCManagedNavigationAdapter adapter;
@@ -2664,34 +2819,83 @@ final class _CCManagedShellSurface extends StatefulWidget {
   State<_CCManagedShellSurface> createState() => _CCManagedShellSurfaceState();
 }
 
-/// Rebuilds a Shell when any of its retained Outlet stacks changes.
-final class _CCManagedShellSurfaceState extends State<_CCManagedShellSurface> {
+/// Rebuilds subscribed surfaces and exposes delivery counts in Flutter Inspector.
+mixin _CCManagedProjectionListener<T extends StatefulWidget> on State<T> {
+  /// Counts incoming notifications only in debug mode.
+  int _notifications = 0;
+
+  /// Schedules the affected projection and records deliveries before Flutter
+  /// coalesces multiple updates into one build.
+  void _onStateChanged() {
+    if (!mounted) return;
+    assert(() {
+      _notifications++;
+      return true;
+    }());
+    setState(() {});
+  }
+
+  @override
+  /// Helps distinguish Store invalidation from inherited and Host rebuilds.
+  void debugFillProperties(DiagnosticPropertiesBuilder properties) {
+    super.debugFillProperties(properties);
+    properties.add(IntProperty('projectionNotifications', _notifications));
+  }
+}
+
+/// Rebuilds a Shell for selection, branch occupancy and exit ownership changes.
+final class _CCManagedShellSurfaceState extends State<_CCManagedShellSurface>
+    with _CCManagedProjectionListener<_CCManagedShellSurface> {
   @override
   /// Subscribes after the State is ready to rebuild.
   void initState() {
     super.initState();
-    widget.adapter._addStateListener(_onStateChanged);
+    widget.adapter._shellListeners.add(widget.shellId, _onStateChanged);
+  }
+
+  /// Last Host layout, invalidated by configuration and inherited changes.
+  Widget? _layout;
+
+  /// Selection and occupancy are the complete mutable inputs to the binding.
+  String? _selection;
+
+  /// Snapshot used for comparison even if an Outlet changes twice in a frame.
+  Set<String>? _occupied;
+
+  @override
+  /// Never mask Flutter dependencies registered directly by the Host builder.
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _layout = null;
   }
 
   @override
-  /// Moves the listener if a structural Route receives another Store instance.
-  void didUpdateWidget(covariant _CCManagedShellSurface oldWidget) {
+  /// A new Host configuration must always reach its builder.
+  void didUpdateWidget(_CCManagedShellSurface oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!identical(oldWidget.adapter, widget.adapter)) {
-      oldWidget.adapter._removeStateListener(_onStateChanged);
-      widget.adapter._addStateListener(_onStateChanged);
-    }
+    _layout = null;
   }
 
-  /// Rebuilds only while this structural surface remains mounted.
-  void _onStateChanged() {
-    if (mounted) setState(() {});
+  @override
+  /// Re-evaluate the Host binding when hot reload changes its implementation.
+  void reassemble() {
+    super.reassemble();
+    _layout = null;
   }
+
+  /// Live child Widgets remain stable while the Host rearranges the Shell.
+  late final _navigators = Map<String, Widget>.unmodifiable({
+    for (final outlet in widget.adapter._shells[widget.shellId]!.outlets)
+      outlet: _CCManagedOutletNavigator(
+        adapter: widget.adapter,
+        outlet: outlet,
+      ),
+  });
 
   @override
   /// Releases the Store callback before this Route leaves the tree.
   void dispose() {
-    widget.adapter._removeStateListener(_onStateChanged);
+    widget.adapter._shellListeners.remove(widget.shellId, _onStateChanged);
     super.dispose();
   }
 
@@ -2701,72 +2905,58 @@ final class _CCManagedShellSurfaceState extends State<_CCManagedShellSurface> {
     // The structural Route may rebuild during its exit after Runtime shutdown.
     // Its Store has retired; never call a Host binding with cleared metadata.
     if (widget.adapter._disposed) return const SizedBox.shrink();
-    final route = ModalRoute.of(context);
-    final exit = widget.adapter._shellRenderExits[route];
+    final exit = widget.adapter._shellRenderExits[widget.route];
     // Re-entry transfers these Outlet keys to the new structural Route. Keep
     // this tombstone until the old outer Route completes so it cannot rebuild
     // the live Store and become a second Navigator owner.
-    if (exit?.projectionRetired ?? false) return const SizedBox.shrink();
+    if (exit?.projectionRetired ?? false) {
+      _layout = null;
+      return const SizedBox.shrink();
+    }
     final shell = widget.adapter._shells[widget.shellId]!;
     final binding = widget.adapter._shellBindings[widget.shellId]!;
-    final rootDismissal = widget.adapter._observers['root']?._popupDismissal;
-    final shellDismissal =
-        route != null && identical(rootDismissal?.revealedShell?.target, route)
-        ? rootDismissal
-        : null;
     final activeOutlet =
         exit?.activeOutlet ??
         widget.adapter._state.activeOutletsByShell[widget.shellId] ??
         shell.initialOutlet;
-    final navigators = <String, Widget>{
-      for (final outlet in shell.outlets)
-        outlet: _CCManagedOutletNavigator(
-          adapter: widget.adapter,
-          outlet: outlet,
-          frozenPages: exit?.pages?[outlet],
-          shellDismissal: shellDismissal,
-        ),
-    };
-    return binding.builder(
+    final occupied =
+        exit?.occupiedOutlets ??
+        shell.outlets.where(widget.adapter._outletOccupied).toSet();
+    if (_layout != null &&
+        _selection == activeOutlet &&
+        setEquals(_occupied, occupied)) {
+      return _layout!;
+    }
+    final adapter = widget.adapter;
+    // A scope captured by the Host must see the frozen occupancy immediately
+    // on Pop without retaining the structural Route after its transition.
+    final route = WeakReference(widget.route);
+    final layout = binding.builder(
       context,
       CCManagedShellScope._(
         shellId: shell.shellId,
         type: shell.type,
         outlets: shell.outlets,
         activeOutlet: activeOutlet,
-        navigators: Map.unmodifiable(navigators),
-        hasEntries: (outlet) =>
-            widget.adapter._shellHasEntries(shell.shellId, outlet),
+        navigators: _navigators,
+        hasEntries: (outlet) => adapter._shellHasEntries(
+          shell.shellId,
+          outlet,
+          adapter._shellRenderExits[route.target]?.occupiedOutlets,
+        ),
         activateOutlet: (outlet) =>
-            widget.adapter._activateOutlet(shell.shellId, outlet),
+            adapter._activateOutlet(shell.shellId, outlet),
       ),
     );
+    _selection = activeOutlet;
+    _occupied = occupied;
+    _layout = layout;
+    return layout;
   }
 }
 
-/// State listener backing the public adaptive Outlet renderer.
+/// Validates the Host configuration independently of Store notifications.
 final class _CCManagedOutletState extends State<CCManagedOutlet> {
-  @override
-  /// Validates and subscribes to the backend Store.
-  void initState() {
-    super.initState();
-    _validateOutlet();
-    widget.backend.adapter._addStateListener(_onStateChanged);
-  }
-
-  @override
-  /// Transfers the listener when Host composition replaces the backend.
-  void didUpdateWidget(covariant CCManagedOutlet oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (!identical(oldWidget.backend, widget.backend)) {
-      oldWidget.backend.adapter._removeStateListener(_onStateChanged);
-      _validateOutlet();
-      widget.backend.adapter._addStateListener(_onStateChanged);
-    } else if (oldWidget.outlet != widget.outlet) {
-      _validateOutlet();
-    }
-  }
-
   /// Rejects unknown and root Outlet composition mistakes.
   void _validateOutlet() {
     if (widget.outlet == 'root' ||
@@ -2777,25 +2967,16 @@ final class _CCManagedOutletState extends State<CCManagedOutlet> {
     }
   }
 
-  /// Rebuilds declarative Pages after one Store revision.
-  void _onStateChanged() {
-    if (mounted) setState(() {});
-  }
-
-  @override
-  /// Detaches the Store listener deterministically.
-  void dispose() {
-    widget.backend.adapter._removeStateListener(_onStateChanged);
-    super.dispose();
-  }
-
   @override
   /// Renders the exact named Outlet Navigator.
-  Widget build(BuildContext context) => _CCManagedOutletNavigator(
-    adapter: widget.backend.adapter,
-    outlet: widget.outlet,
-    baseBuilder: widget.baseBuilder,
-  );
+  Widget build(BuildContext context) {
+    _validateOutlet();
+    return _CCManagedOutletNavigator(
+      adapter: widget.backend.adapter,
+      outlet: widget.outlet,
+      hostOutlet: widget,
+    );
+  }
 }
 
 /// Builds one Navigator while keeping focus separate from route placement.
@@ -2804,9 +2985,7 @@ final class _CCManagedOutletNavigator extends StatelessWidget {
   const _CCManagedOutletNavigator({
     required this.adapter,
     required this.outlet,
-    this.baseBuilder,
-    this.frozenPages,
-    this.shellDismissal,
+    this.hostOutlet,
   });
 
   /// Store projected by the child Navigator.
@@ -2815,20 +2994,15 @@ final class _CCManagedOutletNavigator extends StatelessWidget {
   /// Host-registered Outlet identity.
   final String outlet;
 
-  /// Host-local bottom surface, without managed identity or Scope ownership.
-  final WidgetBuilder? baseBuilder;
-
-  /// Projection retained only while its outer Shell is visibly exiting.
-  final List<Page<Object?>>? frozenPages;
-
-  /// Root popup dismissal shared only by the Outlets of the revealed Shell.
-  final _CCManagedPopupDismissal? shellDismissal;
+  /// Host configuration whose replacement requests fresh destinations.
+  /// Shell-owned Navigators receive only the Store projection.
+  final CCManagedOutlet? hostOutlet;
 
   @override
   /// Wraps interaction only to select context-free Back fallback.
   Widget build(BuildContext context) => Focus(
     onFocusChange: (focused) {
-      if (focused) adapter._focusOutlet(outlet);
+      if (focused) adapter._focusOutlet(outlet, fromFocus: true);
     },
     child: Listener(
       behavior: HitTestBehavior.translucent,
@@ -2837,9 +3011,7 @@ final class _CCManagedOutletNavigator extends StatelessWidget {
         child: _CCManagedNavigatorRenderer(
           adapter: adapter,
           outlet: outlet,
-          baseBuilder: baseBuilder,
-          frozenPages: frozenPages,
-          shellDismissal: shellDismissal,
+          hostOutlet: hostOutlet,
         ),
       ),
     ),
@@ -2855,22 +3027,16 @@ final class _CCManagedRendererKey
   const _CCManagedRendererKey(super.value);
 }
 
-/// Allows the affected Navigators to reuse Pages for the dismissal frame.
+/// Identifies the managed Page revealed for the rest of this frame.
 final class _CCManagedPopupDismissal {
-  /// Captures the navigation inputs when the Navigator confirmed the Pop.
-  _CCManagedPopupDismissal(this.revision, {this.revealedShell});
+  /// Holds only a payload-free key, even if the frame is delayed.
+  _CCManagedPopupDismissal(this.key);
 
-  /// Only a Navigator already displaying this revision may reuse its Pages.
-  final int revision;
+  /// Exact Entry revealed in this Navigator generation.
+  final LocalKey key;
 
-  /// Exact Shell Route revealed by a root popup, without retaining that Route.
-  final WeakReference<Route<dynamic>>? revealedShell;
-
-  /// The post-frame callback retires this marker without holding the Adapter.
+  /// The post-frame callback closes the window without retaining the observer.
   bool active = true;
-
-  /// Permits reuse only within the unchanged dismissal frame.
-  bool canReuseAt(int revision) => active && this.revision == revision;
 }
 
 /// Owns one actual Navigator generation, independently of retained Entries.
@@ -2879,9 +3045,7 @@ final class _CCManagedNavigatorRenderer extends StatefulWidget {
   _CCManagedNavigatorRenderer({
     required this.adapter,
     required this.outlet,
-    this.baseBuilder,
-    this.frozenPages,
-    this.shellDismissal,
+    this.hostOutlet,
   }) : super(key: _CCManagedRendererKey(adapter._host.navigatorKeyFor(outlet)));
 
   /// Logical Stack owner, which can outlive this mounted renderer.
@@ -2890,14 +3054,9 @@ final class _CCManagedNavigatorRenderer extends StatefulWidget {
   /// Exact partition rendered by this Navigator.
   final String outlet;
 
-  /// Optional non-business base for a named Outlet.
-  final WidgetBuilder? baseBuilder;
-
-  /// Outgoing Shell projection, independent of the already committed Store.
-  final List<Page<Object?>>? frozenPages;
-
-  /// Dismissal of a root popup that covered this renderer's Shell.
-  final _CCManagedPopupDismissal? shellDismissal;
+  /// Supplies the optional base and distinguishes Host refreshes from Store
+  /// notifications, even when Flutter coalesces both into one build.
+  final CCManagedOutlet? hostOutlet;
 
   @override
   /// Creates deterministic attach/detach ownership for this renderer.
@@ -2907,101 +3066,191 @@ final class _CCManagedNavigatorRenderer extends StatefulWidget {
 
 /// Fences observer callbacks across unmount, replacement and same-frame remount.
 final class _CCManagedNavigatorRendererState
-    extends State<_CCManagedNavigatorRenderer> {
+    extends State<_CCManagedNavigatorRenderer>
+    with _CCManagedProjectionListener<_CCManagedNavigatorRenderer> {
   /// Observer identity doubles as the generation token.
   late _CCManagedNavigatorObserver _observer;
 
-  /// Navigation revision represented by this renderer's current live Pages.
-  int? _projectedRevision;
+  /// Only a live projection of the same Host configuration can be reused.
+  bool _canReuse = false;
 
   @override
   /// Attaches before Flutter can mount any child Route.
   void initState() {
     super.initState();
     _observer = widget.adapter._attachRenderer(widget.outlet);
+    widget.adapter._outletListeners.add(widget.outlet, _onStateChanged);
   }
 
   @override
   /// Moves ownership if a Host reuses this Widget position for another Outlet.
   void didUpdateWidget(covariant _CCManagedNavigatorRenderer oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.hostOutlet, widget.hostOutlet)) {
+      _canReuse = false;
+    }
     if (!identical(oldWidget.adapter, widget.adapter) ||
         oldWidget.outlet != widget.outlet) {
-      _projectedRevision = null;
+      _canReuse = false;
+      oldWidget.adapter._outletListeners.remove(
+        oldWidget.outlet,
+        _onStateChanged,
+      );
       oldWidget.adapter._detachRenderer(_observer);
       _observer = widget.adapter._attachRenderer(widget.outlet);
+      widget.adapter._outletListeners.add(widget.outlet, _onStateChanged);
     }
   }
 
   @override
   /// Drops all rendering-only ownership, preserving business Entries/results.
   void dispose() {
+    widget.adapter._outletListeners.remove(widget.outlet, _onStateChanged);
     widget.adapter._detachRenderer(_observer);
     super.dispose();
   }
 
   @override
-  /// Builds Pages with one semantic boundary per Navigator generation.
-  ///
-  /// The boundary keeps adaptive reparenting from reusing semantic geometry
-  /// merged into the previous parent, without replacing business Entries.
-  Widget build(BuildContext context) => Semantics(
-    container: true,
-    child: Navigator(
-      key: widget.adapter._host.navigatorKeyFor(widget.outlet),
-      pages: _projectPages(),
-      observers: widget.outlet == 'root'
-          ? widget.adapter._rootObservers
-          : [_observer],
-      onDidRemovePage: widget.adapter._didRemovePage,
-    ),
-  );
+  /// Notifies only retained Routes whose Page content actually changed.
+  Widget build(BuildContext context) {
+    final adapter = widget.adapter;
+    final mountedNavigator = adapter._navigatorForOutlet(widget.outlet)?.widget;
+    final previous = mountedNavigator?.observers.contains(_observer) == true
+        ? mountedNavigator
+        : null;
+    final previousPages = <LocalKey, Page<Object?>>{};
+    if (previous != null) {
+      for (final page in previous.pages) {
+        if (page.key case final key?) previousPages[key] = page;
+      }
+    }
+    final pages = _projectPages(previousPages, previous?.pages);
+    return _CCManagedPageChanges(
+      disposed: adapter._disposed,
+      changed: {
+        for (final page in pages)
+          if (page is! _CCManagedShellPage &&
+              previousPages.containsKey(page.key) &&
+              !identical(page, previousPages[page.key]))
+            page.key!,
+      },
+      // Keep each Navigator's semantic geometry separate during pane moves.
+      child: Semantics(
+        container: true,
+        child: previous != null && identical(previous.pages, pages)
+            ? previous
+            : Navigator(
+                key: adapter._host.navigatorKeyFor(widget.outlet),
+                pages: pages,
+                observers: widget.outlet == 'root'
+                    ? adapter._rootObservers
+                    : [_observer],
+                onDidRemovePage: adapter._didRemovePage,
+              ),
+      ),
+    );
+  }
 
-  /// Reuses live Pages for a foreign popup Pop at an unchanged revision.
-  /// The mounted Navigator owns the only retained Page list. A normal rebuild
-  /// projects new Pages and gives destination builders their usual inputs.
-  List<Page<Object?>> _projectPages() {
-    if (widget.frozenPages case final pages?) {
-      _projectedRevision = null;
+  /// Retains exact Entry identities unless the Host supplied a new Outlet.
+  /// A local Push during popup dismissal also refreshes the revealed Page.
+  List<Page<Object?>> _projectPages(
+    Map<LocalKey, Page<Object?>> previousPages,
+    List<Page<Object?>>? previous,
+  ) {
+    if (widget.adapter._frozenPagesFor(widget.outlet) case final pages?) {
+      _canReuse = false;
       return pages;
     }
     final adapter = widget.adapter;
-    final revision = adapter._state.projectionRevision;
-    final reuseForDismissal =
-        _observer._popupDismissal?.canReuseAt(revision) == true ||
-        widget.shellDismissal?.canReuseAt(revision) == true;
-    Map<LocalKey, Page<Object?>>? previousPages;
-    if (reuseForDismissal && _projectedRevision == revision) {
-      final navigator = adapter._navigatorForOutlet(widget.outlet);
-      if (navigator != null && navigator.widget.observers.contains(_observer)) {
-        previousPages = Map.identity();
-        for (final page in navigator.widget.pages) {
-          if (page.key case final key?) previousPages[key] = page;
+    final dismissal = _observer._popupDismissal;
+    final refreshKey =
+        dismissal != null &&
+            dismissal.active &&
+            adapter
+                ._entriesForOutlet(widget.outlet)
+                .any((entry) => !previousPages.containsKey(entry.pageKey))
+        ? dismissal.key
+        : null;
+    Page<Object?> pageFor(_CCManagedEntry entry) {
+      if (_canReuse && !identical(entry.pageKey, refreshKey)) {
+        final previous = previousPages[entry.pageKey];
+        if (previous != null && identical(previous.key, entry.pageKey)) {
+          return previous;
         }
       }
+      return adapter._buildPage(entry);
     }
-    Page<Object?> pageFor(_CCManagedEntry entry) =>
-        previousPages?[entry.pageKey] ?? adapter._buildPage(entry);
 
+    final base = previousPages.values.firstOrNull;
     final pages = widget.outlet == 'root'
-        ? adapter._buildRootPages(pageFor)
+        ? adapter._buildRootPages(pageFor, previousPages)
         : adapter._buildOutletPages(
             widget.outlet,
             pageFor,
-            baseBuilder: widget.baseBuilder,
+            baseBuilder: widget.hostOutlet?.baseBuilder,
+            previousBase:
+                _canReuse &&
+                    base is _CCManagedPlaceholderPage &&
+                    base.child != null
+                ? base
+                : null,
           );
-    _projectedRevision = revision;
-    return pages;
+    _canReuse = true;
+    // Flutter requires non-empty pages. Diffing a new placeholder would push
+    // it *above* the last remaining imperative Route. Keep this generation's
+    // list identity until a real Page arrives, dropping every retired payload.
+    if (pages.length == 1 &&
+        pages.single is _CCManagedPlaceholderPage &&
+        widget.hostOutlet?.baseBuilder == null &&
+        _observer.foreignEntries.isNotEmpty &&
+        _observer._liveRoutes.every(_observer.foreignEntries.containsKey)) {
+      if (previous is _CCManagedProjection) {
+        previous.retire(pages.single);
+        return previous;
+      }
+    }
+    // A temporary push can be removed again before Flutter builds. Require
+    // ordered object identity so a Host refresh or replacement always wins.
+    if (previous != null && previous.length == pages.length) {
+      var index = 0;
+      while (index < pages.length && identical(previous[index], pages[index])) {
+        index++;
+      }
+      if (index == pages.length) return previous;
+    }
+    return _CCManagedProjection(pages);
+  }
+}
+
+/// Read-only Navigator input that can relinquish a fully removed projection.
+///
+/// Only the Renderer retires this view, after the observer confirms every
+/// Page has gone. Actual outgoing Routes keep their own settings until disposal.
+final class _CCManagedProjection extends UnmodifiableListView<Page<Object?>> {
+  /// Owns the snapshot shared with Flutter, including a frozen Shell exit.
+  _CCManagedProjection(List<Page<Object?>> pages) : this._([...pages]);
+
+  /// Exposes only the read-only view to Flutter.
+  _CCManagedProjection._(this._pages) : super(_pages);
+
+  /// Renderer-owned storage for one declarative update.
+  final List<Page<Object?>> _pages;
+
+  /// Releases Widgets and route arguments while a pageless Route owns the stack.
+  void retire(Page<Object?> placeholder) {
+    _pages
+      ..clear()
+      ..add(placeholder);
   }
 }
 
 /// Internal page displayed only while the first Runtime location is unresolved.
 final class _CCManagedPlaceholderPage extends Page<Object?> {
   /// Creates the stable non-business placeholder Page.
-  const _CCManagedPlaceholderPage({super.key, this.builder});
+  const _CCManagedPlaceholderPage({super.key, this.child});
 
-  /// Optional local Host surface; null produces the startup placeholder.
-  final WidgetBuilder? builder;
+  /// A stable Host subtree survives transition-driven dependency changes.
+  final Widget? child;
 
   @override
   /// Creates a zero-duration Route with no managed Entry or payload.
@@ -3009,20 +3258,47 @@ final class _CCManagedPlaceholderPage extends Page<Object?> {
     settings: this,
     transitionDuration: Duration.zero,
     reverseTransitionDuration: Duration.zero,
-    pageBuilder: (context, _, _) =>
-        (ModalRoute.of(context)!.settings as _CCManagedPlaceholderPage).builder
-            ?.call(context) ??
-        const SizedBox.shrink(),
+    pageBuilder: (_, _, _) => const _CCManagedBaseContent(),
   );
 }
+
+/// Supplies stable Host content while Navigator rebuilds its page builders.
+final class _CCManagedBaseContent extends StatelessWidget {
+  /// Defers the Host builder until the base itself needs rebuilding.
+  const _CCManagedBaseContent();
+
+  @override
+  /// The Host Builder tracks its own dependencies independently of this lookup.
+  Widget build(BuildContext context) {
+    final page =
+        _CCManagedPageChanges.watch(context) as _CCManagedPlaceholderPage;
+    return page.child ?? const SizedBox.shrink();
+  }
+}
+
+/// Branch and child identity without retaining a detached child Navigator.
+typedef _CCShellPopTarget = ({
+  String outlet,
+  String? entryId,
+  WeakReference<Route<dynamic>>? child,
+});
 
 /// Correlates one maybePop continuation with the actual Navigator callback.
 final class _CCManagedPopOperation {
   /// Creates an uncommitted claim for a single live Navigator Route.
-  _CCManagedPopOperation();
+  _CCManagedPopOperation({
+    required this.shellTarget,
+    required this.approvedExit,
+  });
 
   /// Correlates Flutter's async maybePop continuation with its actual observer.
   static final Object zoneKey = Object();
+
+  /// Child that received this operation's approval before Shell bubbling.
+  final _CCShellPopTarget? shellTarget;
+
+  /// True only when Runtime checked Page exit before calling maybePop.
+  final bool approvedExit;
 
   /// True only when this operation's Zone produced the exact didPop callback.
   bool didPop = false;
@@ -3045,6 +3321,7 @@ final class _CCManagedShellRenderExit {
   _CCManagedShellRenderExit({
     required this.shellId,
     required this.activeOutlet,
+    required this.occupiedOutlets,
     required this.pages,
     required VoidCallback onComplete,
   }) : _onComplete = onComplete;
@@ -3057,6 +3334,9 @@ final class _CCManagedShellRenderExit {
 
   /// Keeps the selected branch stable while the active Store reveals its parent.
   final String activeOutlet;
+
+  /// Branch names at exit, independent of empty placeholders and live re-entry.
+  final Set<String> occupiedOutlets;
 
   /// Exact existing child Pages; cleared on Route completion or renderer detach.
   Map<String, List<Page<Object?>>>? pages;
@@ -3115,70 +3395,62 @@ final class _CCManagedRouteExit {
   }
 }
 
-/// Keeps Route content synchronized even when Flutter caches a covered Page.
-final class _CCManagedRouteContent extends StatefulWidget {
-  /// Observes only Store revision; business content remains in current settings.
-  const _CCManagedRouteContent({required this.adapter});
+/// Invalidates cached Route content only for a changed Page in this Navigator.
+final class _CCManagedPageChanges extends InheritedModel<LocalKey> {
+  /// Carries only keys so retired Pages and their payloads can be released.
+  const _CCManagedPageChanges({
+    required this.changed,
+    required this.disposed,
+    required super.child,
+  });
 
-  /// Store that retires anchor content while Flutter owns ordinary exit timing.
-  final CCManagedNavigationAdapter adapter;
+  /// Existing Page keys whose content was replaced in the latest projection.
+  final Set<LocalKey> changed;
+
+  /// Shutting down the Store releases even outgoing Page content.
+  final bool disposed;
+
+  /// Flutter can retain the same Route while replacing its settings in place.
+  /// Subscribe to the Page key independently of current/covered status.
+  static Page<Object?> watch(BuildContext context) {
+    final page = ModalRoute.settingsOf(context)! as Page<Object?>;
+    InheritedModel.inheritFrom<_CCManagedPageChanges>(
+      context,
+      aspect: page.key,
+    );
+    return page;
+  }
 
   @override
-  /// Creates a listener with the same lifetime as the rendered Route subtree.
-  State<_CCManagedRouteContent> createState() => _CCManagedRouteContentState();
+  /// Ordinary pushes and pops keep the content of all retained Pages.
+  bool updateShouldNotify(_CCManagedPageChanges oldWidget) =>
+      disposed != oldWidget.disposed || changed.isNotEmpty;
+
+  @override
+  /// Limits Host refreshes and anchor retirement to their affected keys.
+  bool updateShouldNotifyDependent(
+    _CCManagedPageChanges oldWidget,
+    Set<LocalKey> dependencies,
+  ) => disposed != oldWidget.disposed || dependencies.any(changed.contains);
 }
 
-/// Releases its Store subscription when Flutter removes the Route subtree.
-final class _CCManagedRouteContentState extends State<_CCManagedRouteContent> {
-  @override
-  /// Subscribes once; the owning Adapter is immutable for this Route.
-  void initState() {
-    super.initState();
-    widget.adapter._addStateListener(_changed);
-  }
-
-  /// Rebuilds the dynamic Page content after its managed ownership changes.
-  void _changed() {
-    if (mounted) setState(() {});
-  }
+/// Keeps outgoing content until Flutter finishes the reverse transition.
+/// Empty foreign anchors and shutdown release content before Route disposal.
+final class _CCManagedRouteContent extends StatelessWidget {
+  /// Reads the live Page instead of retaining the original destination.
+  const _CCManagedRouteContent();
 
   @override
-  /// Preserves Flutter's outgoing subtree while dropping retired anchor content.
-  Widget build(BuildContext context) => _managedPageChild(context);
-
-  @override
-  /// Removes the exact callback before releasing the content State.
-  void dispose() {
-    widget.adapter._removeStateListener(_changed);
-    super.dispose();
+  /// Reads the current content even while this Route is covered.
+  Widget build(BuildContext context) {
+    final settings = _CCManagedPageChanges.watch(context);
+    return switch (settings) {
+      final _CCManagedPage page when !page.adapter._disposed => page.child,
+      final _CCManagedGuardedPage page when !page.adapter._disposed =>
+        page.child,
+      _ => const SizedBox.shrink(),
+    };
   }
-}
-
-/// Keeps outgoing animation content until Flutter disposes its Route subtree.
-///
-/// Store removal ends the result immediately; the render-exit binding keeps
-/// its Scope available until the reverse transition ends. Retained foreign
-/// anchors and disposed backends clear content early because they can outlive
-/// every business Entry.
-Widget _managedPageChild(BuildContext context) {
-  final settings = ModalRoute.of(context)!.settings;
-  final adapter = switch (settings) {
-    final _CCManagedPage page => page.adapter,
-    final _CCManagedGuardedPage page => page.adapter,
-    _ => null,
-  };
-  if (adapter == null ||
-      adapter._disposed ||
-      adapter._foreignAnchors.values.any(
-        (anchor) => anchor.page.key == (settings as Page).key,
-      )) {
-    return const SizedBox.shrink();
-  }
-  return switch (settings) {
-    final _CCManagedPage page => page.child,
-    final _CCManagedGuardedPage page => page.child,
-    _ => const SizedBox.shrink(),
-  };
 }
 
 /// Private Page identity distinguishes owned entries from arbitrary copied keys.
@@ -3212,7 +3484,7 @@ final class _CCManagedPage extends Page<Object?> {
   Route<Object?> createRoute(BuildContext context) =>
       CCFlutterRouteFactory.createRoute<Object?>(
         context: context,
-        child: _CCManagedRouteContent(adapter: adapter),
+        child: const _CCManagedRouteContent(),
         presentation: presentation,
         settings: this,
         predictiveBackHandler: predictiveBackHandler,
@@ -3236,7 +3508,7 @@ final class _CCManagedGuardedPage extends CCFlutterPage<Object?> {
     super.predictiveBackHandler,
   });
 
-  /// Adapter that owns the corresponding managed Entry and PopEntry gate.
+  /// Adapter that owns the corresponding managed Entry and gesture gate.
   final CCManagedNavigationAdapter adapter;
 
   @override
@@ -3246,16 +3518,18 @@ final class _CCManagedGuardedPage extends CCFlutterPage<Object?> {
     final useCupertino = switch (value.routeType) {
       CCPageRouteType.cupertino => true,
       CCPageRouteType.material => false,
-      CCPageRouteType.platformDefault => _usesCupertinoRouteFamily(context),
+      CCPageRouteType.platformDefault =>
+        CCFlutterRouteFactory._usesCupertinoRouteFamily(context),
     };
     final usesInteractiveIosTransition =
-        useCupertino || Theme.of(context).platform == TargetPlatform.iOS;
+        useCupertino ||
+        Theme.of(_CCNavigationLookup(context)).platform == TargetPlatform.iOS;
     if (value.transition != CCPageTransitionType.platformDefault ||
         !value.opaque ||
         !usesInteractiveIosTransition) {
       return CCFlutterRouteFactory.createRoute<Object?>(
         context: context,
-        child: _CCManagedRouteContent(adapter: adapter),
+        child: const _CCManagedRouteContent(),
         presentation: presentation,
         settings: this,
         predictiveBackHandler: predictiveBackHandler,
@@ -3265,106 +3539,133 @@ final class _CCManagedGuardedPage extends CCFlutterPage<Object?> {
       return _CCManagedGuardedCupertinoPageRoute<Object?>(
         settings: this,
         fullscreenDialog: value.fullscreenDialog,
-        builder: (_) => _CCManagedRouteContent(adapter: adapter),
-        preparePopGesture: adapter._prepareManagedPopGesture,
+        builder: (_) => const _CCManagedRouteContent(),
       );
     }
     return _CCManagedGuardedMaterialPageRoute<Object?>(
       settings: this,
       fullscreenDialog: value.fullscreenDialog,
-      builder: (_) => _CCManagedRouteContent(adapter: adapter),
-      preparePopGesture: adapter._prepareManagedPopGesture,
+      builder: (_) => const _CCManagedRouteContent(),
     );
   }
-
-  /// Resolves Material versus Cupertino Host ownership without Theme ambiguity.
-  static bool _usesCupertinoRouteFamily(BuildContext context) {
-    bool? useCupertino;
-    context.visitAncestorElements((element) {
-      final widget = element.widget;
-      if (widget is MaterialApp) {
-        useCupertino = false;
-        return false;
-      }
-      if (widget is CupertinoApp) {
-        useCupertino = true;
-        return false;
-      }
-      return true;
-    });
-    return useCupertino ??
-        context.dependOnInheritedWidgetOfExactType<InheritedCupertinoTheme>() !=
-            null;
-  }
 }
 
-/// Material Route that opens its PopEntry only for an allowed edge swipe.
-final class _CCManagedGuardedMaterialPageRoute<T> extends MaterialPageRoute<T> {
-  /// Creates a Material route coordinated by [preparePopGesture].
-  _CCManagedGuardedMaterialPageRoute({
-    required super.builder,
-    required this.preparePopGesture,
-    super.settings,
-    super.fullscreenDialog,
-  });
-
-  /// Synchronously evaluates and prepares the managed gesture gate.
-  final bool Function(Route<dynamic> route) preparePopGesture;
-
-  @override
-  /// Allows Flutter to start only after Runtime policy opens the PopEntry.
-  bool get popGestureEnabled =>
-      preparePopGesture(this) && super.popGestureEnabled;
-}
-
-/// Cupertino Route that opens its PopEntry only for an allowed edge swipe.
-final class _CCManagedGuardedCupertinoPageRoute<T>
-    extends CupertinoPageRoute<T> {
-  /// Creates a Cupertino route coordinated by [preparePopGesture].
-  _CCManagedGuardedCupertinoPageRoute({
-    required super.builder,
-    required this.preparePopGesture,
-    super.settings,
-    super.fullscreenDialog,
-  });
-
-  /// Synchronously evaluates and prepares the managed gesture gate.
-  final bool Function(Route<dynamic> route) preparePopGesture;
-
-  @override
-  /// Allows Flutter to start only after Runtime policy opens the PopEntry.
-  bool get popGestureEnabled =>
-      preparePopGesture(this) && super.popGestureEnabled;
-}
-
-/// Adapter-owned PopEntry bridging synchronous Runtime policy to Flutter.
+/// Intercepts only a guarded Page exit before Flutter notifies PopScope/Form.
 ///
-/// The entry remains closed outside an approved Pop so guarded Routes cannot
-/// begin an interactive gesture that would bypass Runtime policy.
-final class _CCManagedPopEntry extends PopEntry<Object?> {
-  /// Creates a closed gate with one result-aware attempt callback.
-  _CCManagedPopEntry({required this.onInvoked})
-    : canPopNotifier = ValueNotifier<bool>(false);
+/// Reading popDisposition never runs application policy. Native local vetoes,
+/// first-route bubbling and LocalHistory retain Flutter's own disposition.
+mixin _CCManagedPopGate<T> on ModalRoute<T> {
+  /// Attached only while the observer owns this exact rendered destination.
+  CCManagedNavigationAdapter? _owner;
 
-  /// Callback invoked after Flutter accepts or rejects a Pop attempt.
-  final void Function(bool didPop, Object? result) onInvoked;
+  /// True only during the synchronous Flutter swipe eligibility check.
+  bool _checkingSwipe = false;
 
-  /// Prevents an approved retry from recursively evaluating the same guard.
-  bool retrying = false;
-
-  /// Mutable gate consumed by [ModalRoute.popDisposition].
-  @override
-  final ValueNotifier<bool> canPopNotifier;
-
-  @override
-  /// Forwards Flutter's result-aware notification to the Adapter.
-  void onPopInvokedWithResult(bool didPop, Object? result) {
-    onInvoked(didPop, result);
+  /// The current Runtime operation owns its approval across asynchronous willPop.
+  bool get _runtimeApproved {
+    final operation = _owner?._pendingPops[this];
+    return operation != null &&
+        operation.approvedExit &&
+        identical(Zone.current[_CCManagedPopOperation.zoneKey], operation);
   }
 
-  /// Releases the notifier after unregistering this PopEntry.
-  void dispose() => canPopNotifier.dispose();
+  /// A closed gate applies only to an actual exit from this concrete Route.
+  bool get _gateClosed =>
+      _owner?._hasPopGuardEvaluator == true &&
+      !_checkingSwipe &&
+      !_runtimeApproved &&
+      !willHandlePopInternally;
+
+  @override
+  /// Preserves every native outcome other than an unapproved Page exit.
+  RoutePopDisposition get popDisposition {
+    final native = super.popDisposition;
+    return native == RoutePopDisposition.pop && _gateClosed
+        ? RoutePopDisposition.doNotPop
+        : native;
+  }
+
+  /// Rechecks ownership after application policy, which can change the Stack.
+  bool _allows(CCPopTrigger trigger) {
+    final owner = _owner;
+    final state = navigator;
+    if (owner == null ||
+        state == null ||
+        !isCurrent ||
+        super.popDisposition != RoutePopDisposition.pop)
+      return false;
+    final decision = owner._evaluateNativePopGuard(
+      trigger,
+      owner._nativePopTarget(this),
+    );
+    return decision is CCPopAllow &&
+        identical(owner, _owner) &&
+        identical(state, navigator) &&
+        owner._hasPopGuardEvaluator &&
+        isCurrent &&
+        !willHandlePopInternally &&
+        super.popDisposition == RoutePopDisposition.pop;
+  }
+
+  @override
+  /// A successful native retry delivers its own single success notification.
+  /// Forward genuine refusals unchanged, including the original result.
+  void onPopInvokedWithResult(bool didPop, T? result) {
+    if (!didPop && _gateClosed && _allows(CCPopTrigger.system)) {
+      navigator!.pop<T>(result);
+      return;
+    }
+    super.onPopInvokedWithResult(didPop, result);
+  }
 }
+
+/// Opens only the interactive iOS gate, without evaluating policy during build.
+mixin _CCManagedSwipe<T> on _CCManagedPopGate<T> {
+  @override
+  /// Flutter commits an accepted swipe via direct Pop. No other attempt
+  /// needs permission beyond the synchronous platform eligibility query.
+  bool get popGestureEnabled {
+    if (!_gateClosed) return super.popGestureEnabled;
+    if (!_allows(CCPopTrigger.gesture)) return false;
+    _checkingSwipe = true;
+    try {
+      return super.popGestureEnabled;
+    } finally {
+      _checkingSwipe = false;
+    }
+  }
+}
+
+/// Material iOS transition with exact Route gesture approval.
+final class _CCManagedGuardedMaterialPageRoute<T> = MaterialPageRoute<T>
+    with _CCManagedPopGate<T>, _CCManagedSwipe<T>;
+
+/// Native Cupertino transition with exact Route gesture approval.
+final class _CCManagedGuardedCupertinoPageRoute<T> = CupertinoPageRoute<T>
+    with _CCManagedPopGate<T>, _CCManagedSwipe<T>;
+
+/// Android Material route retaining the predictive-back coordinator.
+final class _CCGuardedPredictiveRoute<T> = _CCPredictiveMaterialPageRoute<T>
+    with _CCManagedPopGate<T>;
+
+/// Material page without an interactive swipe or predictive observer.
+final class _CCGuardedMaterialRoute<T> = MaterialPageRoute<T>
+    with _CCManagedPopGate<T>;
+
+/// Explicit custom transitions retain the factory's builder and timing.
+final class _CCGuardedBuilderRoute<T> = PageRouteBuilder<T>
+    with _CCManagedPopGate<T>;
+
+/// Material dialog preserving the native modal barrier.
+final class _CCGuardedDialogRoute<T> = DialogRoute<T> with _CCManagedPopGate<T>;
+
+/// Cupertino dialog preserving the native modal barrier.
+final class _CCGuardedCupertinoDialogRoute<T> = CupertinoDialogRoute<T>
+    with _CCManagedPopGate<T>;
+
+/// Modal sheet preserving the native drag and dismissal policy.
+final class _CCGuardedSheetRoute<T> = ModalBottomSheetRoute<T>
+    with _CCManagedPopGate<T>;
 
 /// Navigator observer retaining only live Route topology and weak correlations.
 final class _CCManagedNavigatorObserver extends NavigatorObserver {
@@ -3429,7 +3730,6 @@ final class _CCManagedNavigatorObserver extends NavigatorObserver {
       return;
     foreignEntries[route] =
         'managed-foreign-${adapter.hostId}-${++adapter._foreignSequence}';
-    _emitForeign(CCNavigationBackendEventKind.push, route);
   }
 
   @override
@@ -3438,14 +3738,8 @@ final class _CCManagedNavigatorObserver extends NavigatorObserver {
     if (_retired) return;
     _liveRoutes.add(route);
     _mount(route);
+    _emitForeign(CCNavigationBackendEventKind.push, route);
     topRoute = route;
-  }
-
-  @override
-  /// Re-closes a gesture-time PopEntry after commit or cancellation.
-  void didStopUserGesture() {
-    if (_retired) return;
-    adapter._didStopUserGesture(topRoute);
   }
 
   @override
@@ -3453,17 +3747,18 @@ final class _CCManagedNavigatorObserver extends NavigatorObserver {
   void didPop(Route<dynamic> route, Route<dynamic>? previousRoute) {
     if (_retired) return;
     if (route is PopupRoute<dynamic> && foreignEntries.containsKey(route)) {
-      final dismissal = _CCManagedPopupDismissal(
-        adapter._state.projectionRevision,
-        revealedShell:
-            outlet == 'root' && previousRoute?.settings is _CCManagedShellPage
-            ? WeakReference(previousRoute!)
-            : null,
-      );
-      _popupDismissal = dismissal;
-      WidgetsBinding.instance.addPostFrameCallback(
-        (_) => dismissal.active = false,
-      );
+      final key = switch (previousRoute?.settings) {
+        final _CCManagedPage page => page.key,
+        final _CCManagedGuardedPage page => page.key,
+        _ => null,
+      };
+      if (key != null) {
+        final dismissal = _CCManagedPopupDismissal(key);
+        _popupDismissal = dismissal;
+        WidgetsBinding.instance.addPostFrameCallback(
+          (_) => dismissal.active = false,
+        );
+      }
     }
     final operation = adapter._pendingPops[route];
     if (operation != null &&
@@ -3474,10 +3769,10 @@ final class _CCManagedNavigatorObserver extends NavigatorObserver {
                   adapter._topEntryForShellRoute(route))
               ?.backendEntryId;
     }
-    adapter._didPopRoute(route);
+    adapter._didExitRoute(route, CCNavigationBackendEventKind.pop);
     _emitForeign(CCNavigationBackendEventKind.pop, route);
     foreignEntries.remove(route);
-    adapter._releaseForeignAnchors();
+    adapter._releaseForeignAnchors(exited: route);
     adapter._didUnmountRoute(route);
     _liveRoutes.remove(route);
     topRoute = previousRoute;
@@ -3487,9 +3782,10 @@ final class _CCManagedNavigatorObserver extends NavigatorObserver {
   /// Releases an exactly removed Route correlation.
   void didRemove(Route<dynamic> route, Route<dynamic>? previousRoute) {
     if (_retired) return;
+    adapter._didExitRoute(route, CCNavigationBackendEventKind.remove);
     _emitForeign(CCNavigationBackendEventKind.remove, route);
     foreignEntries.remove(route);
-    adapter._releaseForeignAnchors();
+    adapter._releaseForeignAnchors(exited: route);
     adapter._didUnmountRoute(route);
     _liveRoutes.remove(route);
     if (identical(topRoute, route)) topRoute = previousRoute;
@@ -3499,17 +3795,23 @@ final class _CCManagedNavigatorObserver extends NavigatorObserver {
   /// Rebinds a replacement Route while releasing its predecessor.
   void didReplace({Route<dynamic>? newRoute, Route<dynamic>? oldRoute}) {
     if (_retired) return;
+    // Register the new owner before pruning the old Entry, but report the
+    // ledger events in their original remove-then-push order.
+    if (newRoute != null) {
+      _liveRoutes.add(newRoute);
+      _mount(newRoute);
+    }
     if (oldRoute != null) {
+      adapter._didExitRoute(oldRoute, CCNavigationBackendEventKind.remove);
       _emitForeign(CCNavigationBackendEventKind.remove, oldRoute);
       foreignEntries.remove(oldRoute);
       adapter._didUnmountRoute(oldRoute);
       _liveRoutes.remove(oldRoute);
     }
     if (newRoute != null) {
-      _liveRoutes.add(newRoute);
-      _mount(newRoute);
+      _emitForeign(CCNavigationBackendEventKind.push, newRoute);
     }
-    adapter._releaseForeignAnchors();
+    adapter._releaseForeignAnchors(exited: oldRoute);
     if (identical(topRoute, oldRoute)) topRoute = newRoute;
   }
 

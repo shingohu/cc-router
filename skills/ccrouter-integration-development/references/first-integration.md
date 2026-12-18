@@ -14,8 +14,7 @@ Service、Command、Event、InitTask 或 UI Fragment。已经有业务工程时�
   FVM 只是本仓库 Demo 的 SDK 管理方式；消费工程只有在自身采用 FVM 时才使用
   `fvm flutter` / `fvm dart`，否则使用工程自己的 SDK wrapper 或 `flutter` / `dart`。
 - Runtime/Contracts 声明 Dart `^3.10.0`，Generator 与聚合根声明 `^3.11.0`，Demo 声明 `^3.11.5`；完整 Workspace
-  不能用来证明 Dart 3.10 最低版本消费者兼容。当前没有独立的 Flutter 最低版本声明，
-  也未完成 Dart 3.10 最低版本独立消费者认证。
+  不能用来证明 Dart 3.10 最低版本消费者兼容。Flutter 包声明 `environment.flutter: ">=3.44.9"`。
 - 本分支根、Demo FVM 与标准 Flutter CI 配置为 `3.47.9` / Dart `3.13.7`；
   SDK pin 不能代替当前源码和目标平台的通过证据，也不要求消费工程自动切换 SDK。
   标准 Flutter `3.41.9 / 3.44.9 / 3.47.2` 的 2026-09-22 框架测试记录只是历史快照。

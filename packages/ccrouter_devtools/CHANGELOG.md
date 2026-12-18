@@ -2,6 +2,8 @@
 
 ## 0.1.0 - Unreleased
 
+- Require Flutter 3.44.9 or later.
+
 - Display read-only Runtime navigation health for Entries, captured Host
   lifetimes, concurrency gates, Backend desync and observer queue depth.
   Preserve unavailable state for older producers and exclude business payloads.
