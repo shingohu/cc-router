@@ -2,6 +2,9 @@
 
 ## 0.1.0 - Unreleased
 
+- Match late Managed Back receipts to the original target when removal
+  arrives first, even with diagnostic history disabled.
+
 - Add immutable Runtime navigation health with structural cache invalidation
   before external callbacks. Preserve bounded observer waiting depth and each
   listener's FIFO during terminal backpressure, including nested fan-out.

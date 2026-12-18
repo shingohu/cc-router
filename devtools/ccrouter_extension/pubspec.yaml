@@ -6,6 +6,7 @@ resolution: workspace
 
 environment:
   sdk: ^3.10.0
+  flutter: ">=3.44.9"
 
 dependencies:
   ccrouter_devtools_protocol:

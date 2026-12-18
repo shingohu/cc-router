@@ -32,6 +32,8 @@ Android 的有效 application 还须配置
 `CCFlutterRouteFactory` 的 `predictiveBackHandler` 接线，需独立验证其转场。
 自动接线后禁止再手工报告同一序列。
 
+创建 Route 时读取调用位置的当前平台，查询手势资格时读取祖先 Route 是否被覆盖。这两次查询不会让调用方订阅 Theme 或让自建 Navigator 订阅父 Route 状态。转场组件仍会响应 Theme 变化，提交时也会重新核对遮挡和本地返回条件。
+
 Host-only `CCPredictiveBackCoordinator`、handler 与桥类型从 `ccrouter_host.dart` 导出；
 业务页面只使用业务 Facade，不持有这些 SPI。开启与回退通过重建 Backend 生效。
 `adapter.predictiveBackFallbacks` 最多保留 100 条脱敏记录；关闭时为空。
@@ -77,18 +79,21 @@ Android Guard、Modal、透明页面、LocalHistory、自定义转场及不支�
 
 ### iOS Cupertino 返回
 
-iOS 默认 opaque Managed 页面在交互开始前同步评估 Guard：拒绝时页面不移动，允许时
-保留 Flutter 跟手转场，取消保持精确 Entry，提交只退出一层。临时门禁在取消、拒绝启动、
-Route 移除和 Backend dispose 时关闭。自定义转场仍使用保守 fallback。
-iOS 侧滑不是 Android 预测返回开关的同义词，必须分别验收。
+默认转场的 opaque Managed 页面声明 Guard 后，框架在查询 `popGestureEnabled` 时同步判断
+当前 Route 能否退出。拒绝时页面不移动。允许时只在本次调用 Flutter 原生资格检查期间放行，
+函数返回即失效。同帧发起的 `maybePop` 仍需独立判断。Flutter 负责跟手动画和提交，
+取消时保留原 Entry，提交时只退出一层。无 Guard 的页面保留原生行为。
+自定义转场、Modal 和身份无法确认的情况沿用保守处理。iOS 侧滑与 Android 预测返回分别验收。
 
-框架使用 Route 级 `PopEntry` gate，只为 `hasPopGuard` 的精确受保护 Route 安装。无 Guard
-页面保留 Flutter 默认手势。eligibility 查询放行后，gate 仍绑定同一 Route；未真正开始、取消、
-提交、Route 卸载、Guard unbind 或 Backend dispose 时都必须复位/释放。自定义转场、Modal、
-身份未关联或正在结构切换等不能可靠处理的情形采用保守 fallback，不改变页面展示类型。
+### 原生与 Managed 返回的授权范围
 
-系统返回的临时放行与最终 `popDisposition` 检查保持同步，避免跨 await 被另一返回请求借用。
-已完成 legacy willPop 判断的路径不再二次调用同一异步判断；目标改变即放弃旧提交。
+读取 `popDisposition` 不执行 Guard。受保护的 Route 保留 Flutter 的首屏冒泡、页内历史和
+本地拒绝。原生 `Navigator.maybePop(result)` 请求实际离页时，框架在转发给 `PopScope` 或
+`Form` 之前同步核对策略。放行后只交付一次成功通知和原始结果，拒绝时只交付一次失败通知。
+直接调用 `Navigator.pop`、移除或替换 Route 不提供事前策略检查。
+
+Runtime 的返回授权只属于当前操作和目标 Route。等待异步 `willPop` 期间，其他操作不能
+借用这次授权。提交前复核目标和本地限制，目标改变即放弃旧提交，避免重复调用 `willPop`。
 
 ### 页面拥有的异步确认
 

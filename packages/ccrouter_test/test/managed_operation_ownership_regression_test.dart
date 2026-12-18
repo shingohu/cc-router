@@ -345,7 +345,267 @@ void main() {
     );
   }
 
-  testWidgets('Shell receipt identifies its actual selected child at Pop', (
+  for (final action in ['replacement', 'clear', 'removeBelow']) {
+    testWidgets('Last Shell child keeps the native Route after $action', (
+      tester,
+    ) async {
+      final h = await fixture.mount(tester, shell: true);
+      final a = CCRouter.navigator.push(const fixture.PaneIntent('left', 'A'));
+      await tester.pumpAndSettle();
+      final nav = Navigator.of(h.contexts['A']!);
+      final b = MaterialPageRoute<String>(
+        builder: (_) => const Text('native B'),
+      );
+      switch (action) {
+        case 'replacement':
+          fixture.ignore(nav.pushReplacement<String, String>(b, result: 'out'));
+        case 'clear':
+          fixture.ignore(nav.pushAndRemoveUntil(b, (_) => false));
+        case 'removeBelow':
+          fixture.ignore(nav.push(b));
+          await tester.pumpAndSettle();
+          nav.removeRouteBelow(b, 'out');
+      }
+      await tester.pumpAndSettle();
+      expect(nav.mounted, isTrue);
+      expect(find.text('native B'), findsOneWidget);
+      expect(b.isCurrent, isTrue);
+      expect(nav.canPop(), isFalse);
+      expect(await a, action == 'clear' ? null : 'out');
+      expect(h.resources['A']!.disposals, 1);
+      expect(h.backend.adapter.requests.map((r) => r.arguments), ['home']);
+      fixture.ignore(
+        CCRouter.navigator.push(const fixture.PaneIntent('left', 'C')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('probe-C'), findsOneWidget);
+      nav.pop('done');
+      await tester.pumpAndSettle();
+      expect(b.isCurrent, isTrue);
+      expect(find.text('native B'), findsOneWidget);
+      expect(await CCRouter.navigator.maybePop(), isTrue);
+      await tester.pumpAndSettle();
+      expect(find.text('probe-home'), findsOneWidget);
+      expect(nav.mounted, isFalse);
+      expect(
+        CCRouter.activeBackendEntries.where(
+          (e) => e.owner == CCBackendEntryOwner.foreign,
+        ),
+        isEmpty,
+      );
+    });
+  }
+
+  for (final action in ['guard', 'local veto', 'dialog', 'push', 'history']) {
+    testWidgets('Pending Shell exit respects changed child $action', (
+      tester,
+    ) async {
+      final guard = fixture.Guard();
+      final h = await fixture.mount(
+        tester,
+        shell: true,
+        guard: guard,
+        buildDestination: (id) => PopScope<Object?>(
+          canPop: action != 'local veto' || id != 'A',
+          child: Text(id),
+        ),
+      );
+      fixture.ignore(
+        CCRouter.navigator.push(const fixture.PaneIntent('right', 'R')),
+      );
+      await tester.pumpAndSettle();
+      final ctx = tester.element(find.text('R'));
+      final child = ModalRoute.of(ctx)!;
+      final parent = ModalRoute.of(Navigator.of(ctx).context)!;
+      final gate = Completer<bool>();
+      var entered = false;
+      // ignore: deprecated_member_use
+      parent.addScopedWillPopCallback(() {
+        entered = true;
+        return gate.future;
+      });
+      final pending = CCRouter.navigator.maybePopOutcome(result: 'stale');
+      await tester.pump();
+      expect(entered, isTrue);
+      if (action == 'dialog') {
+        unawaited(
+          showDialog<void>(
+            context: ctx,
+            useRootNavigator: false,
+            builder: (_) => const AlertDialog(title: Text('stay')),
+          ),
+        );
+      } else if (action == 'history') {
+        child.addLocalHistoryEntry(LocalHistoryEntry());
+      } else {
+        fixture.ignore(
+          CCRouter.navigator.push(
+            fixture.PaneIntent(action == 'guard' ? 'left' : 'right', 'A'),
+          ),
+        );
+      }
+      await tester.pumpAndSettle();
+      gate.complete(true);
+      final outcome = await pending;
+      await tester.pumpAndSettle();
+      expect(outcome.handled, isTrue);
+      expect(outcome.removedEntryOwner, CCPopRemovedEntryOwner.none);
+      expect(parent.isCurrent, isTrue);
+      expect(h.backend.adapter.requests.map((r) => r.arguments), contains('R'));
+      if (action == 'dialog') {
+        expect(find.text('stay'), findsOneWidget);
+      } else if (action == 'history') {
+        expect(child.willHandlePopInternally, isTrue);
+      } else {
+        expect(find.text('A'), findsOneWidget);
+        if (action == 'guard') {
+          expect(
+            (await CCRouter.navigator.maybePopOutcome()).guardDeniedCode,
+            'left_locked',
+          );
+        }
+      }
+    });
+  }
+
+  for (final action in ['pop', 'remove', 'replace']) {
+    testWidgets('Shell $action keeps its own native result during maybePop', (
+      tester,
+    ) async {
+      final h = await fixture.mount(tester, shell: true);
+      final managed = <String?>[], native = <Object?>[];
+      unawaited(
+        CCRouter.navigator
+            .push(const fixture.PaneIntent('left', 'A'))
+            .then(managed.add),
+      );
+      await tester.pumpAndSettle();
+      final route = ModalRoute.of(Navigator.of(h.contexts['A']!).context)!;
+      unawaited(route.popped.then(native.add));
+      final gate = Completer<bool>();
+      // ignore: deprecated_member_use
+      route.addScopedWillPopCallback(() => gate.future);
+      final pending = CCRouter.navigator.maybePopOutcome(result: 'pending');
+      await tester.pump();
+      final nav = route.navigator!;
+      switch (action) {
+        case 'pop':
+          nav.pop('actual');
+        case 'remove':
+          nav.removeRoute(route, 'actual');
+        case 'replace':
+          fixture.ignore(
+            nav.pushReplacement<String, String>(
+              MaterialPageRoute<String>(builder: (_) => const Text('B')),
+              result: 'actual',
+            ),
+          );
+      }
+      await tester.pumpAndSettle();
+      gate.complete(true);
+      expect((await pending).removedEntryOwner, CCPopRemovedEntryOwner.none);
+      await tester.pumpAndSettle();
+      expect(native, ['actual']);
+      expect(managed, native);
+      expect(h.resources['A']!.disposals, 1);
+    });
+  }
+
+  for (final animating in [false, true]) {
+    testWidgets(
+      'Gesture probe never approves another maybePop (animating=$animating)',
+      (tester) async {
+        final guard = fixture.Guard();
+        final h = await fixture.mount(tester, guard: guard);
+        fixture.ignore(CCRouter.navigator.push(const fixture.Intent('A')));
+        if (animating) {
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 30));
+        } else {
+          await tester.pumpAndSettle();
+        }
+        final route = ModalRoute.of(h.contexts['A']!)!;
+        expect(route.popGestureEnabled, !animating);
+        guard.seen.clear();
+        guard.locked = true;
+        expect(await route.navigator!.maybePop('other'), isTrue);
+        await tester.pumpAndSettle();
+        expect(guard.seen, ['probe.detail']);
+        expect(route.isCurrent, isTrue);
+        expect(h.resources['A']!.disposals, 0);
+      },
+    );
+  }
+
+  testWidgets('Child Back cannot bubble to a different selected branch', (
+    tester,
+  ) async {
+    final guard = fixture.Guard();
+    final h = await fixture.mount(tester, shell: true, guard: guard);
+    fixture.ignore(
+      CCRouter.navigator.push(const fixture.PaneIntent('right', 'R')),
+    );
+    await tester.pumpAndSettle();
+    final gate = Completer<bool>();
+    final child = ModalRoute.of(h.contexts['R']!)!;
+    // ignore: deprecated_member_use
+    child.addScopedWillPopCallback(() => gate.future);
+    final pending = CCRouter.navigator.maybePopOutcome(result: 'stale');
+    await tester.pump();
+    fixture.ignore(
+      CCRouter.navigator.push(const fixture.PaneIntent('left', 'L')),
+    );
+    await tester.pumpAndSettle();
+    gate.complete(true);
+    final outcome = await pending;
+    await tester.pumpAndSettle();
+    expect(outcome.handled, isTrue);
+    expect(outcome.removedEntryOwner, CCPopRemovedEntryOwner.none);
+    expect(h.resources['L']!.disposals, 0);
+    expect(h.resources['R']!.disposals, 0);
+    expect(
+      (await CCRouter.navigator.maybePopOutcome()).guardDeniedCode,
+      'left_locked',
+    );
+  });
+
+  testWidgets('Guarded iOS swipe can cancel, deny and then commit once', (
+    tester,
+  ) async {
+    final guard = fixture.Guard();
+    final h = await fixture.mount(tester, guard: guard);
+    final results = <String?>[];
+    unawaited(
+      CCRouter.navigator.push(const fixture.Intent('A')).then(results.add),
+    );
+    await tester.pumpAndSettle();
+    final route = ModalRoute.of(h.contexts['A']!)!;
+    final resource = h.resources['A']!;
+    final swipe = await tester.startGesture(const Offset(1, 300));
+    await swipe.moveBy(const Offset(40, 0));
+    await tester.pump();
+    await swipe.moveBy(const Offset(100, 0));
+    await tester.pump();
+    expect(route.navigator!.userGestureInProgress, isTrue);
+    await swipe.cancel();
+    await tester.pumpAndSettle();
+    expect(route.isCurrent, isTrue);
+    expect(results, isEmpty);
+    expect(resource.disposals, 0);
+    guard.locked = true;
+    await tester.flingFrom(const Offset(1, 300), const Offset(500, 0), 1000);
+    await tester.pumpAndSettle();
+    expect(route.isCurrent, isTrue);
+    expect(results, isEmpty);
+    guard.locked = false;
+    await tester.flingFrom(const Offset(1, 300), const Offset(500, 0), 1000);
+    await tester.pumpAndSettle();
+    expect(results, [null]);
+    expect(resource.disposals, 1);
+    expect(find.text('probe-home'), findsOneWidget);
+  });
+
+  testWidgets('Waiting Shell Back cannot transfer its result to a new branch', (
     tester,
   ) async {
     final h = await fixture.mount(tester, shell: true);
@@ -369,9 +629,16 @@ void main() {
     gate.complete(true);
     final outcome = await pending;
     await tester.pumpAndSettle();
-    expect(outcome.removedBackendEntryId, rightEntry.backendEntryId);
+    expect(outcome.handled, isTrue);
+    expect(outcome.removedEntryOwner, CCPopRemovedEntryOwner.none);
+    expect(outcome.removedBackendEntryId, isNull);
+    expect(h.resources['R1']!.disposals, 0);
+    expect(h.resources['L1']!.disposals, 0);
+    final fresh = await CCRouter.navigator.maybePopOutcome(result: 'fresh');
+    await tester.pumpAndSettle();
+    expect(fresh.removedBackendEntryId, rightEntry.backendEntryId);
     expect(await left, isNull);
-    expect(await right, 'selected');
+    expect(await right, 'fresh');
     expect(tester.takeException(), isNull);
   });
 
@@ -407,6 +674,117 @@ void main() {
       expect(resource.disposals, 1);
       expect(tester.takeException(), isNull);
     });
+  }
+
+  for (final native in [true, false]) {
+    testWidgets(
+      'Conditional Shell retains occupied children until exit completes (native=$native)',
+      (tester) async {
+        final h = await fixture.mount(
+          tester,
+          shell: true,
+          mountOccupiedOnly: true,
+        );
+        final result = CCRouter.navigator.push(
+          const fixture.PaneIntent('left', 'L1'),
+        );
+        await tester.pumpAndSettle();
+        final resource = h.resources['L1']!;
+        final child = Navigator.of(h.contexts['L1']!);
+        final route = ModalRoute.of(child.context)!;
+        if (native) {
+          h.backend.host.navigatorKey.currentState!.pop('exit');
+        } else {
+          await CCRouter.navigator.maybePopOutcome(result: 'exit');
+        }
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 40));
+        expect(route.animation!.status, AnimationStatus.reverse);
+        expect(await result, 'exit');
+        expect(h.shellScope!.hasEntries('left'), isTrue);
+        expect(h.shellScope!.hasEntries('right'), isFalse);
+        expect(
+          () => h.shellScope!.hasEntries('missing'),
+          throwsA(isA<CCNavigationAdapterError>()),
+        );
+        expect(child.mounted, isTrue);
+        expect(find.text('probe-L1', skipOffstage: false), findsOneWidget);
+        expect(resource.disposals, 0);
+        expect(
+          CCRouter.routeService<fixture.Resource>(h.contexts['L1']!),
+          same(resource),
+        );
+        await tester.pumpAndSettle();
+        expect(child.mounted, isFalse);
+        expect(resource.disposals, 1);
+        expect(find.text('probe-home'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
+  for (final sibling in [false, true]) {
+    testWidgets(
+      'Exact close keeps a conditional Outlet through its last local popup (sibling=$sibling)',
+      (tester) async {
+        final h = await fixture.mount(
+          tester,
+          shell: true,
+          mountOccupiedOnly: true,
+        );
+        if (sibling) {
+          fixture.ignore(
+            CCRouter.navigator.push(const fixture.PaneIntent('right', 'R1')),
+          );
+          await tester.pumpAndSettle();
+        }
+        final result = CCRouter.navigator.push(
+          const fixture.PaneIntent('left', 'L1'),
+        );
+        await tester.pumpAndSettle();
+        final ctx = h.contexts['L1']!;
+        final child = Navigator.of(ctx);
+        final handle = CCRouter.routeEntryHandleOf(ctx)!;
+        final resource = h.resources['L1']!;
+        final reports = <String?>[];
+        final dialogs = <DialogRoute<String>>[];
+        for (final id in ['lower', 'upper']) {
+          final popup = DialogRoute<String>(
+            context: ctx,
+            builder: (_) => AlertDialog(title: Text(id)),
+          );
+          dialogs.add(popup);
+          unawaited(child.push(popup).then(reports.add));
+          await tester.pumpAndSettle();
+        }
+        await CCRouter.navigator.close(handle, result: 'closed');
+        await tester.pumpAndSettle();
+        expect(await result, 'closed');
+        expect(resource.disposals, 1);
+        expect(find.text('probe-L1', skipOffstage: false), findsNothing);
+        expect(find.text('upper'), findsOneWidget);
+        expect(child.mounted, isTrue);
+        expect(h.shellScope!.hasEntries('left'), isTrue);
+        expect(reports, isEmpty);
+        child.pop('first');
+        await tester.pumpAndSettle();
+        expect(dialogs.first.isCurrent, isTrue);
+        expect(find.text('lower'), findsOneWidget);
+        expect(reports, ['first']);
+        child.pop('last');
+        await tester.pumpAndSettle();
+        expect(reports, ['first', 'last']);
+        expect(child.mounted, isFalse);
+        expect(resource.disposals, 1);
+        if (sibling) {
+          expect(h.shellScope!.hasEntries('left'), isFalse);
+          expect(h.shellScope!.hasEntries('right'), isTrue);
+          expect(find.text('probe-R1'), findsOneWidget);
+        } else {
+          expect(find.text('probe-home'), findsOneWidget);
+        }
+      },
+    );
   }
 
   testWidgets('LocalHistory removed during wait cannot bypass denied exit', (

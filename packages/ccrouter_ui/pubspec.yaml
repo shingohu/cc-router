@@ -5,6 +5,7 @@ publish_to: none
 resolution: workspace
 environment:
   sdk: ^3.10.0
+  flutter: ">=3.44.9"
 dependencies:
   ccrouter: ^0.1.0
   ccrouter_contracts: ^0.1.0

@@ -2,6 +2,8 @@
 
 ## 0.1.0 (unreleased)
 
+- Require Flutter 3.44.9 or later.
+
 - Enforce generated UI identity length and lowercase Owner grammar at Host attachment; reject malformed SPI before catalog installation.
 
 - Normalize malformed generated versions/ranges to sanitized staleGeneratedOutput

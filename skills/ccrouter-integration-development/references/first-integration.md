@@ -11,12 +11,11 @@ Service、Command、Event、InitTask 或 UI Fragment。已经有业务工程时�
 ## 1. 确认版本、来源和工程角色
 
 - 使用工程已选定的 FVM SDK，并确认当前安装的 CCRouter API 与本文一致。
-- 框架 Package 声明 Dart `^3.10.0`，框架仓库 Demo 声明 `^3.11.5`；完整 Workspace
-  不能用来证明 Dart 3.10 最低版本消费者兼容。当前没有独立的 Flutter 最低版本声明，
-  也未完成 Dart 3.10 最低版本独立消费者认证。
-- 标准 Flutter CI 配置为 `3.41.9` / Dart `3.11.5`；Demo 的 FVM 标识
-  `ohos/oh-3.41.9-release` 实际报告 Flutter `3.41.10-ohos-1.0.0` / Dart `3.11.5`。
-  这些是工程基线，不能代替当前源码和目标平台的通过证据，也不要求消费工程自动切换 SDK。
+- 接入 `ccrouter` 的工程最低需要 Flutter `3.44.9`。框架 Package 声明 Dart `^3.10.0`，
+  Demo 声明 `^3.11.5`。纯 Dart 契约包无需声明 Flutter 约束，Dart 3.10 独立消费者尚未完成认证。
+- 标准 Flutter CI 使用 `3.44.9` / Dart `3.12.2`。Demo FVM 标识
+  `ohos/oh-3.44.9-release` 实际报告 Flutter `3.44.9+ohos-1.0.0` / Dart `3.12.2`。
+  消费工程可在支持范围内选用自己的 SDK，并单独验证目标平台。
   标准 Flutter `3.41.9 / 3.44.9 / 3.47.2` 的 2026-09-22 框架测试记录只是历史快照。
   使用 `fvm flutter --version --machine` 核对实际 SDK，Flutter 使用其配套 Dart；不同 SDK
   使用独立工作区与构建缓存，各自执行 Pub，不复制 `.dart_tool` 或 `build`。

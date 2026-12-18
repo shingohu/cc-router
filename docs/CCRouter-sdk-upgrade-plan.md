@@ -3,7 +3,7 @@
 ## 1. 状态与目标
 
 - 基线盘点日期：2026-10-04；2026-10-24 按 Managed-only 架构修订后续步骤。
-- 状态：升级候选计划；本次文档修订不选择目标 SDK、不升级依赖，也不证明旧版本矩阵在当前源码通过。
+- 2026-12-18 更新。Flutter 下限已调整为 `3.44.9`，实际验证范围见[SDK 兼容性验证](CCRouter-sdk-compatibility.md)。下文保留原始盘点和后续升级步骤。
 - 范围：框架适配、生成正确性、IDE 插件、CLI/Hook、DevTools、平台验证及文档同步。
 - 本文管理升级工作；[SDK 兼容性验证](CCRouter-sdk-compatibility.md) 保存实际运行矩阵；
   [正式发布门禁](CCRouter-release-readiness.md) 仍是唯一发布清单。
@@ -29,7 +29,7 @@ Flutter 应使用它自带的 Dart；Pure Dart 包可以另测独立 Dart SDK，
 | IDE 插件及 loader | `analyzer 8.4.0`、`analyzer_plugin 0.13.10` | 独立依赖图，不在 Workspace 内；与 Generator Analyzer 无须同版本 |
 | DevTools Extension | `devtools_extensions` / `devtools_app_shared` 均为 `^0.4.0`，lock 为 `0.4.0` | 应与实际 DevTools 宿主验证；Web 构建按 Extension 文档使用标准 Flutter |
 
-根目录没有提交 `.fvmrc`；Demo 的 `.fvm/fvm_config.json` 声明 OHOS SDK。不能只看配置文本
+根目录没有提交 `.fvmrc`，Demo 通过 `demo/.fvmrc` 选择 OHOS SDK。不能只看配置文本
 判断实际执行路径，根目录 FVM 默认、Demo、IDE 和全局 CLI 可能使用不同 SDK。
 
 已知历史约束：build_runner 优化计划记录过候选 `2.16.1` 的 Analyzer/meta 组合与当前 Flutter
@@ -79,7 +79,7 @@ pin 冲突。该记录不是永久版本结论；目标 SDK 确定后重新解�
 | 生成缓存与分发 | SDK/tool identity、热命中、失效、旧产物删除、失败恢复、只读 Git/Pub、团队 clone | `bin/src/build_plan.dart`、`portable_generation_state.dart`、CLI 快速路径；必要的证明变更应版本化，保留完整参考路径 |
 | Analyzer 插件 | SDK Server 协议、AST API、新语法、声明身份、overlay/磁盘刷新、诊断清除、Quick Fix 坐标、多个分析根和进程退出 | `packages/ccrouter_analyzer_plugin` 及独立测试；普通 Analyzer 和 `generate --check` 仍是插件不可用时的门禁，不静默屏蔽错误 |
 | 插件 bootstrap / CLI | 插件自身、loader、CLI 模板、Demo bootstrap 是否匹配；全局 CLI snapshot 是否可在目标 SDK 重建 | 插件和 `tools/analyzer_plugin` pubspec、`bin/src/analyzer_installation.dart`、Demo `tools`；固定来源安装 smoke 后才能更新 Demo ref，不使用浮动 main |
-| Flutter Route/Host | Page/Route Factory、默认平台动画、Cupertino 返回、PopScope/Guard、系统返回、typed result、生命周期、Foreign Popup、Host/Outlet 隔离 | `ccrouter/lib/src/flutter_route_factory.dart`、生命周期/Host 与 `ccrouter/lib/src/managed_router.dart`；重点防止“能编译但侧滑或返回保护失效” |
+| Flutter Route/Host | 按 [Navigator 兼容性约束](CCRouter-route-design.md#flutter-navigator-行为兼容性约束) 对照原生栈、结果、回调、生命周期、转场与手势 | 复核 `onDidRemovePage` 与 Observer 时序、`BuildContext` 接口、Theme 平台覆盖、弹窗构造的间接依赖、单双栏切换及未变化分支的重建次数 |
 | Managed Stack 与 Host | Shell/StatefulShell、父栈重建、Host/Outlet 定位、重复 Host 注册、renderer 重挂、系统返回与精确 close | 检查 `ccrouter` Managed 实现及 Core 协调；不恢复 GoRouter 依赖或以其旧测试代替原生回归 |
 | App 封装 | `MaterialApp.router` 属性、locale/theme/快捷键等转发、Router ownership 和 dispose 顺序 | `ccrouter/lib/src/managed_router_app.dart`；只补真实接入需求，不盲目复制新 SDK 所有参数 |
 | DevTools / 应用示例 | 框架 VM Service、Extension 宿主协议及 Web 构建；应用示例另测手势/滚动、Consent 与 Popup 归因 | Analytics、Firebase、Network、KV Storage 的业务或插件升级归 Demo/应用，不迁入框架或算作框架能力 |

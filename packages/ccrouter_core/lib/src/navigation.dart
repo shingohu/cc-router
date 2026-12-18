@@ -222,6 +222,10 @@ extension CCRouterRuntimeNavigation on CCRouterRuntime {
       // authorizes only the original registration, never a same-ID replacement.
       if (_disposed || registration.isCancelled) return retired;
       final adapter = _requiredNavigationAdapter;
+      // A removal event can precede the async receipt. Preserve the target
+      // identity even when diagnostic history immediately evicts that event.
+      final targetEntry =
+          _backendEntries[(target ?? _activePopTarget)?.backendEntryId];
       if (target != null && adapter is CCNavigationScopedPopCoordinator) {
         final outcome = (await _awaitNavigationBackend(
           () => (adapter as CCNavigationScopedPopCoordinator).maybePopOutcomeAt(
@@ -232,7 +236,11 @@ extension CCRouterRuntimeNavigation on CCRouterRuntime {
           registration: registration,
           retired: retired,
         )).copyWith(trigger: trigger);
-        _applyManagedPopOutcome(outcome, registration: registration);
+        _applyManagedPopOutcome(
+          outcome,
+          registration: registration,
+          targetEntry: targetEntry,
+        );
         return outcome;
       }
       if (adapter is CCNavigationPopCoordinator) {
@@ -242,7 +250,11 @@ extension CCRouterRuntimeNavigation on CCRouterRuntime {
           registration: registration,
           retired: retired,
         )).copyWith(trigger: trigger);
-        _applyManagedPopOutcome(outcome, registration: registration);
+        _applyManagedPopOutcome(
+          outcome,
+          registration: registration,
+          targetEntry: targetEntry,
+        );
         return outcome;
       }
       final handled = await _awaitNavigationBackend(
@@ -281,6 +293,7 @@ extension CCRouterRuntimeNavigation on CCRouterRuntime {
   void _applyManagedPopOutcome(
     CCPopOutcome outcome, {
     CCCancellationToken? registration,
+    _BackendEntryRecord? targetEntry,
   }) {
     if (_disposed || registration?.isCancelled == true) return;
     if (outcome.removedEntryOwner != CCPopRemovedEntryOwner.managed) return;
@@ -289,7 +302,10 @@ extension CCRouterRuntimeNavigation on CCRouterRuntime {
       _recordUncorrelatedManagedPop(outcome);
       return;
     }
-    final backendEntry = _backendEntries[backendEntryId];
+    final current = _backendEntries[backendEntryId];
+    final backendEntry =
+        current ??
+        (targetEntry?.backendEntryId == backendEntryId ? targetEntry : null);
     if (backendEntry != null &&
         (backendEntry.owner != CCBackendEntryOwner.managed ||
             (outcome.hostId != null &&
@@ -307,6 +323,12 @@ extension CCRouterRuntimeNavigation on CCRouterRuntime {
           _removeRouteEntry(entry, reason: 'maybePop');
           return;
         }
+      }
+      // The exact managed Entry has already left via its observer or result.
+      // A missing or mismatched identity still follows the diagnostic path.
+      if (current == null ||
+          current.lifecycleState == CCBackendEntryLifecycleState.removed) {
+        return;
       }
     }
     if (_usesManagedRemovalConfirmationFor(

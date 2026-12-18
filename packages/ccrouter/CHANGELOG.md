@@ -2,6 +2,13 @@
 
 ## 0.1.0 - Unreleased
 
+- Require Flutter 3.44.9 or later. Preserve native removal results across
+  Observer callback ordering changes and avoid duplicate PopScope/Form
+  callbacks on guarded exits. Keep swipe approval local to the gesture check.
+- Reuse unchanged Pages, Shells and Outlet Navigators during navigation and
+  exit transitions. Avoid implicit subscriptions from navigation queries,
+  dialog creation and lifecycle binding. Explicit subscriptions still update.
+
 - Preserve distinct Contract consumer ranges when merging Host bundles; deduplicate
   only complete requirement values so merged snapshots do not lose constraints.
 

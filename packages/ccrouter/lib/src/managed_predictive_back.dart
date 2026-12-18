@@ -1,7 +1,4 @@
-import 'package:ccrouter_contracts/ccrouter_contracts.dart';
-import 'package:flutter/widgets.dart';
-
-import 'predictive_back_coordinator.dart';
+part of 'facade.dart';
 
 /// Stable reason why the Managed predictive-back bridge used Flutter fallback.
 enum CCManagedPredictiveBackFallbackReason {

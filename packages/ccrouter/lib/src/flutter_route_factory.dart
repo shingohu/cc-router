@@ -1,8 +1,11 @@
-import 'package:ccrouter_contracts/ccrouter_contracts.dart';
-import 'package:flutter/cupertino.dart';
-import 'package:flutter/material.dart';
+part of 'facade.dart';
 
-part 'flutter_predictive_back.dart';
+/// Selects guarded subclasses only for an explicitly guarded Managed Page.
+bool _hasManagedGuard(RouteSettings? settings) =>
+    settings is _CCManagedGuardedPage ||
+    (settings is _CCManagedPage &&
+        settings.name != null &&
+        settings.adapter._routeRequiresPopGuard(settings.name!));
 
 /// Creates Flutter Routes and Pages from backend-neutral presentation data.
 ///
@@ -70,17 +73,20 @@ abstract final class CCFlutterRouteFactory {
       settings,
       predictiveBackHandler,
     ),
-    final CCModalBottomSheetPresentation value => ModalBottomSheetRoute<T>(
-      builder: (_) => child,
-      backgroundColor: value.transparent ? Colors.transparent : null,
-      elevation: value.transparent ? 0 : null,
-      isDismissible: value.isDismissible,
-      enableDrag: value.enableDrag,
-      isScrollControlled: value.isScrollControlled,
-      showDragHandle: value.showDragHandle,
-      useSafeArea: value.useSafeArea,
-      settings: settings,
-    ),
+    final CCModalBottomSheetPresentation value =>
+      (_hasManagedGuard(settings)
+          ? _CCGuardedSheetRoute<T>.new
+          : ModalBottomSheetRoute<T>.new)(
+        builder: (_) => child,
+        backgroundColor: value.transparent ? Colors.transparent : null,
+        elevation: value.transparent ? 0 : null,
+        isDismissible: value.isDismissible,
+        enableDrag: value.enableDrag,
+        isScrollControlled: value.isScrollControlled,
+        showDragHandle: value.showDragHandle,
+        useSafeArea: value.useSafeArea,
+        settings: settings,
+      ),
     final CCDialogPresentation value => _dialogRoute<T>(
       context,
       child,
@@ -115,15 +121,20 @@ abstract final class CCFlutterRouteFactory {
         );
       }
       if (predictiveBackHandler != null &&
-          Theme.of(context).platform == TargetPlatform.android) {
-        return _CCPredictiveMaterialPageRoute<T>(
+          Theme.of(_CCNavigationLookup(context)).platform ==
+              TargetPlatform.android) {
+        return (_hasManagedGuard(settings)
+            ? _CCGuardedPredictiveRoute<T>.new
+            : _CCPredictiveMaterialPageRoute<T>.new)(
           settings: settings,
           fullscreenDialog: presentation.fullscreenDialog,
           builder: (_) => child,
           handler: predictiveBackHandler,
         );
       }
-      return MaterialPageRoute<T>(
+      return (_hasManagedGuard(settings)
+          ? _CCGuardedMaterialRoute<T>.new
+          : MaterialPageRoute<T>.new)(
         settings: settings,
         fullscreenDialog: presentation.fullscreenDialog,
         builder: (_) => child,
@@ -134,7 +145,9 @@ abstract final class CCFlutterRouteFactory {
             presentation.transition == CCPageTransitionType.platformDefault
         ? Duration.zero
         : const Duration(milliseconds: 300);
-    return PageRouteBuilder<T>(
+    return (_hasManagedGuard(settings)
+        ? _CCGuardedBuilderRoute<T>.new
+        : PageRouteBuilder<T>.new)(
       settings: settings,
       pageBuilder: (_, _, _) => child,
       opaque: presentation.opaque,
@@ -181,6 +194,17 @@ abstract final class CCFlutterRouteFactory {
       ),
   };
 
+  /// Flutter's Cupertino modal barrier has light and dark variants.
+  /// Read brightness without retaining the caller. Resolving a dynamic color
+  /// via resolveFrom would require a real Element for debug diagnostics.
+  static Color _cupertinoBarrierColor(_CCNavigationLookup lookup) {
+    final color = kCupertinoModalBarrierColor;
+    if (color is! CupertinoDynamicColor) return color;
+    return CupertinoTheme.maybeBrightnessOf(lookup) == Brightness.dark
+        ? color.darkColor
+        : color.color;
+  }
+
   /// Chooses the requested dialog family and safe barrier default.
   static Route<T> _dialogRoute<T>(
     BuildContext context,
@@ -194,15 +218,29 @@ abstract final class CCFlutterRouteFactory {
       CCDialogRouteType.platformDefault => _usesCupertinoRouteFamily(context),
     };
     final dismissible = presentation.barrierDismissible ?? !useCupertino;
+    // Flutter reads the barrier label and Cupertino dynamic color immediately.
+    // Dialog content still receives Flutter's live builder context.
+    final lookup = _CCNavigationLookup(context);
     return useCupertino
-        ? CupertinoDialogRoute<T>(
+        ? (_hasManagedGuard(settings)
+              ? _CCGuardedCupertinoDialogRoute<T>.new
+              : CupertinoDialogRoute<T>.new)(
             context: context,
+            barrierLabel: CupertinoLocalizations.of(
+              lookup,
+            ).modalBarrierDismissLabel,
+            barrierColor: _cupertinoBarrierColor(lookup),
             builder: (_) => child,
             barrierDismissible: dismissible,
             settings: settings,
           )
-        : DialogRoute<T>(
+        : (_hasManagedGuard(settings)
+              ? _CCGuardedDialogRoute<T>.new
+              : DialogRoute<T>.new)(
             context: context,
+            barrierLabel: MaterialLocalizations.of(
+              lookup,
+            ).modalBarrierDismissLabel,
             builder: (_) => child,
             barrierDismissible: dismissible,
             useSafeArea: presentation.useSafeArea,
@@ -231,7 +269,7 @@ abstract final class CCFlutterRouteFactory {
       return true;
     });
     return useCupertino ??
-        context.dependOnInheritedWidgetOfExactType<InheritedCupertinoTheme>() !=
+        context.getInheritedWidgetOfExactType<InheritedCupertinoTheme>() !=
             null;
   }
 }

@@ -136,6 +136,41 @@ Use for authorization and navigation policy before backend mutation. Allowed out
 
 Use for synchronous route exit rules. It may inspect current in-memory state. It must not display a Dialog or await I/O. Put asynchronous confirmation UI in `PopScope`, then explicitly call the navigator after confirmation.
 
+Native `Navigator.maybePop` preserves Flutter first-route bubbling and LocalHistory.
+A Guard allow produces no intermediate refusal. Use the final `didPop` value
+in `PopScope` or `Form` without filtering duplicate attempts.
+
+### Existing native navigation
+
+The Managed Adapter follows Flutter's `didPop`, `didRemove` and `didReplace`.
+For `removeRoute`, `removeRouteBelow`, `replace`, `pushReplacement` and
+`pushAndRemoveUntil`, let the Adapter consume the original Route result and
+release its Scope after the exit transition. Do not issue a second close or Pop.
+Use `maybePop` when exit policy must run before a page leaves.
+
+When closing a Managed Page above a native Route, leave the underlying Route
+and any covering dialog to Flutter. The Adapter retires an empty anchor if
+Flutter removes or replaces it. Only the selected branch can bubble out of
+its Shell. A local history entry consumed by a native page leaves
+`removedEntryOwner` at `none`. If local history vanishes before bubbling,
+the original child's exit Guard still applies.
+
+An imperative Route in a Shell Outlet keeps its Navigator alive after native
+replacement removes the last Managed Page. When a pending Shell Back loses
+its target, `maybePopOutcome` reports handled with no removal. Do not retry
+automatically against the new branch. If a concurrent native action exits
+the Shell, its actual result goes to the selected page.
+
+Replacing an existing branch top beneath another Shell or a root page keeps
+the covering layers in place, including their URL, focus and Back target.
+Back reveals the replacement after the covers leave. Cross-Shell Push still
+activates the destination Shell. When an exact close removes the last Entry
+under a local popup, `hasEntries` stays true until the empty anchor retires.
+The closed Entry's result and Route Scope are released independently. An exiting Shell preserves
+its selected branch, child Pages and `hasEntries` values together so a
+conditional child Navigator remains mounted during the reverse animation.
+The outgoing layout does not delay delivery of the navigation result.
+
 ### Aspect
 
 Use for found/arrival/completion/failure observation, latency and sanitized attribution. Aspect exceptions must not change navigation. Never include full URI, arguments, Extra, tokens, or business result objects in telemetry.
@@ -144,18 +179,35 @@ Use for found/arrival/completion/failure observation, latency and sanitized attr
 
 Use `PageShow/PageHide` to observe whether a PageRoute is current in an active Outlet. It is not pixel visibility and not Widget creation/destruction. Use foreground/background only for app lifecycle observation. Do not own/dispose resources from these callbacks.
 
-Covering a Managed page with a PopupRoute and then dismissing it delivers
+Covering an observed Managed or foreign PageRoute with a PopupRoute and then dismissing it delivers
 `onPageHide` and `onPageShow` without rebuilding the subscriber through the
-lifecycle binding. Foreign PageRoutes can still rebuild when Flutter reports
-route status changes. Subscribers inside the PopupRoute remain inert.
+lifecycle binding. Explicit Flutter dependencies still update normally.
+Subscribers inside the PopupRoute remain inert.
 When a custom Host reparents a `bindRouteEntry` subtree with a `GlobalKey`,
 its State is retained as the subtree moves into a PopupRoute and back out.
 
-When a foreign PopupRoute dismissal redraws an unchanged navigation state,
-the popup's Navigator reuses its mounted Pages and their destination Widgets
-for that frame. A root popup can also reveal a Shell Route, whose child
-Outlets can reuse their Pages. An independent Outlet rebuild runs its
-destination builders, as does a navigation update.
+Ordinary Managed Push and Pop update only the affected Navigator stacks.
+Retained Entries reuse their Pages and content even between root and Shell.
+A Push in the same Navigator and frame as a foreign PopupRoute dismissal
+also refreshes the Managed page just revealed. Deeper pages and sibling
+Outlets keep their content. Revealing a Shell under a root popup does not
+refresh its children. A new `CCManagedOutlet` instance refreshes that
+Outlet's destinations and `baseBuilder` even during navigation.
+
+Visibility-only changes preserve Navigator projections. The Shell layout
+responds to branch selection and to branches gaining their first Entry or
+losing their last one. Closing an inactive branch's page preserves the
+current Router location. Opening the same URI as a new current Entry still
+reports a location change.
+
+After native `didPop`, the Adapter removes the Entry synchronously and delivers
+the result through `Route.popped`. A later close or replace cannot overwrite it.
+Visibility callbacks still fire. A new or replacement Entry
+builds its own destination even for the same route. Use a page-local subscription
+such as `ValueListenableBuilder` for changing data. Reading a captured variable
+in a destination builder does not subscribe the page to changes. Flutter still
+rebuilds dependents of `Theme.of` or `ModalRoute.isCurrentOf` when those values
+change. Keep such subscriptions close to the Widgets that need them.
 
 ### Development Diagnostics
 

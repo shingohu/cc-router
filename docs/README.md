@@ -2,6 +2,10 @@
 
 ## 状态说明
 
+- 2026-12-18 Flutter 最低版本为 `3.44.9`。导航与 SDK 改动遵循
+  [Navigator 行为兼容性约束](CCRouter-route-design.md#flutter-navigator-行为兼容性约束)，
+  参见[双 SDK 回归记录](CCRouter-sdk-compatibility.md#2026-12-18-navigator-行为与重建范围)。
+
 - 2026-10-25 [Managed 装配与健康诊断循环审查](validation/20261025-managed-health-review/report.md)：
   明确默认／高级 Host 入口、只读健康计数含义和 Backend 换代流程；装配、清理、快照及背压
   修复通过框架 1599 项、Demo 114 项和 DevTools／协议 24 项自动化，范围不扩展到新的真机验收。

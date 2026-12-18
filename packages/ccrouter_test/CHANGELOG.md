@@ -2,6 +2,8 @@
 
 ## 0.1.0 - Unreleased
 
+- Require Flutter 3.44.9 or later.
+
 - Add the explicit `ccrouter_ui_test.dart` entry with `CCUIFragmentTestHost` for
   real generated Assembly/Renderer tests, owned unmount/shutdown, failure cleanup
   and sequential default Host isolation.
